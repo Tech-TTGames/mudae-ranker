@@ -455,7 +455,7 @@ const toggleCloudSync = async () => {
             ? '🔄 Syncing...'
             : isCloudConnected
               ? '🟢 Cloud Connected'
-              : '⚪ IndexedDB Local'
+              : '⚪ Local Save'
         }}
       </button>
 
