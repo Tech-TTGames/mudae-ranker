@@ -30,7 +30,20 @@ export interface Character {
 }
 
 export const CHARACTER_KEYS: (keyof Character)[] = [
-  'id', 'name', 'originalName', 'minimizedName', 'series', 'imageUrl', 'note',
-  'skip', 'flag', 'linkedTo', 'totalMatches', 'endlessMatches', 'swissMatches',
-  'placementMatchesLeft', 'mu', 'sigma'
+  'id',
+  'name',
+  'originalName',
+  'minimizedName',
+  'series',
+  'imageUrl',
+  'note',
+  'skip',
+  'flag',
+  'linkedTo',
+  'totalMatches',
+  'endlessMatches',
+  'swissMatches',
+  'placementMatchesLeft',
+  'mu',
+  'sigma',
 ]

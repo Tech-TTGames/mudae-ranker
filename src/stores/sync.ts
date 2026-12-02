@@ -1,12 +1,26 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import type { AppSavePayload } from '@/types/app'
+import type { AppSavePayload, GistManifest, ProfileMeta } from '@/types/app'
+
+interface GistFileEntry {
+  filename?: string
+  content?: string
+  truncated?: boolean
+  raw_url?: string
+}
+
+export interface CloudWorkspaceResult {
+  manifest: GistManifest | null
+  saves: Record<string, AppSavePayload>
+  legacyPayload: AppSavePayload | null
+}
 
 export const useSyncStore = defineStore('sync', () => {
   // --- Configuration ---
   const APP_CLIENT_ID = 'Iv23likoa1dq7SF8pdRm'
   const WORKER_URL = '/a/token'
-  const GIST_FILENAME = 'mudae_ranker_sync.json'
+  const MANIFEST_FILENAME = 'mudae_ranker_manifest.json'
+  const LEGACY_GIST_FILENAME = 'mudae_ranker_sync.json'
 
   // --- State ---
   const githubToken = ref(localStorage.getItem('gh_sync_token') || '')
@@ -15,7 +29,7 @@ export const useSyncStore = defineStore('sync', () => {
 
   const isSyncing = ref(false)
   const syncError = ref<string | null>(null)
-  const lastSyncedCloudState = ref<string | null>(null)
+  const lastSyncedHashes = ref<Record<string, string>>({})
 
   // --- Helpers ---
   function getOrCreateDeviceId(): string {
@@ -27,7 +41,9 @@ export const useSyncStore = defineStore('sync', () => {
     return id
   }
 
-  // --- Actions: Authentication & Initialization ---
+  function getProfileFilename(profileId: string): string {
+    return `profile_${profileId}.json`
+  }
 
   /**
    * Redirects the user to GitHub for OAuth consent.
@@ -56,11 +72,12 @@ export const useSyncStore = defineStore('sync', () => {
   }
 
   /**
-   * Scans the user's Gists for the sync file, or creates a private one if it doesn't exist.
+   * Scans the user's Gists for either the v2 multi-file manifest or the v1 legacy sync file,
+   * or creates a fresh multi-file Gist if neither exists.
    */
   async function findOrCreateSyncGist(
     token: string,
-    initialPayload: string,
+    initialFiles: Record<string, { content: string }>,
   ): Promise<{ id: string; isNew: boolean }> {
     const headers = {
       Authorization: `Bearer ${token}`,
@@ -69,32 +86,41 @@ export const useSyncStore = defineStore('sync', () => {
 
     // 1. Search for existing Gist
     const getResponse = await fetch('https://api.github.com/gists?per_page=100', { headers })
+    if (!getResponse.ok) {
+      throw new Error(`GitHub Gist Lookup Error: ${getResponse.status}`)
+    }
     const gists = await getResponse.json()
 
     const existingGist = Array.isArray(gists)
-      ? gists.find((g) => g.files && g.files[GIST_FILENAME])
+      ? gists.find((g) => g.files && (g.files[MANIFEST_FILENAME] || g.files[LEGACY_GIST_FILENAME]))
       : null
 
     if (existingGist) {
       return { id: existingGist.id, isNew: false }
     }
 
-    // 2. Create new Gist if not found
+    // 2. Create a new Gist if not found
     const createResponse = await fetch('https://api.github.com/gists', {
       method: 'POST',
-      headers,
+      headers: {
+        ...headers,
+        'Content-Type': 'application/json',
+      },
       body: JSON.stringify({
-        description: 'Mudae Ranker Cross-device Sync Data',
+        description: 'Mudae Ranker Multi-Profile Sync Data',
         public: false,
-        files: {
-          [GIST_FILENAME]: {
-            content: initialPayload,
-          },
-        },
+        files: initialFiles,
       }),
     })
 
+    if (!createResponse.ok) {
+      throw new Error(`GitHub Gist Creation Error: ${createResponse.status}`)
+    }
+
     const createData = await createResponse.json()
+    Object.entries(initialFiles).forEach(([fname, fobj]) => {
+      lastSyncedHashes.value[fname] = fobj.content
+    })
     return { id: createData.id, isNew: true }
   }
 
@@ -108,18 +134,30 @@ export const useSyncStore = defineStore('sync', () => {
   function clearCredentials() {
     githubToken.value = ''
     gistId.value = ''
+    lastSyncedHashes.value = {}
     localStorage.removeItem('gh_sync_token')
     localStorage.removeItem('gh_sync_gist_id')
   }
 
   // --- Actions: Data I/O ---
+  async function readGistFileContent(file: GistFileEntry): Promise<string> {
+    if (file.truncated && file.raw_url) {
+      const rawRes = await fetch(file.raw_url)
+      if (!rawRes.ok) throw new Error(`Failed to fetch truncated Gist file: ${rawRes.status}`)
+      return await rawRes.text()
+    }
+    return file.content || ''
+  }
 
-  async function pullFromGist(): Promise<AppSavePayload | null> {
+  /**
+   * Pulls the entire multi-file Gist workspace (or legacy v1 payload if unmigrated).
+   */
+  async function pullWorkspaceFromGist(): Promise<CloudWorkspaceResult | null> {
     if (!githubToken.value || !gistId.value) return null
 
     isSyncing.value = true
     syncError.value = null
-    const cacheBuster = new Date().getTime()
+    const cacheBuster = Date.now()
 
     try {
       const response = await fetch(
@@ -135,13 +173,39 @@ export const useSyncStore = defineStore('sync', () => {
       if (!response.ok) throw new Error(`GitHub API Error: ${response.status}`)
 
       const data = await response.json()
-      const file = data.files[GIST_FILENAME]
+      const files: Record<string, GistFileEntry> = data.files || {}
 
-      if (file && file.content) {
-        lastSyncedCloudState.value = file.content
-        return JSON.parse(file.content) as AppSavePayload
+      // Case 1: Multi-file v2 Gist
+      const manifestFile = files[MANIFEST_FILENAME]
+      if (manifestFile) {
+        const manifestRaw = await readGistFileContent(manifestFile)
+        lastSyncedHashes.value[MANIFEST_FILENAME] = manifestRaw
+        const manifest = JSON.parse(manifestRaw) as GistManifest
+        const saves: Record<string, AppSavePayload> = {}
+
+        for (const [id, meta] of Object.entries(manifest.profiles || {})) {
+          if (meta.deletedAt) continue
+          const pFilename = getProfileFilename(id)
+          const pFile = files[pFilename]
+          if (pFile) {
+            const pRaw = await readGistFileContent(pFile)
+            lastSyncedHashes.value[pFilename] = pRaw
+            saves[id] = JSON.parse(pRaw) as AppSavePayload
+          }
+        }
+
+        return { manifest, saves, legacyPayload: null }
       }
-      throw new Error('Sync file missing inside target Gist.')
+
+      // Case 2: Legacy single-file v1 Gist
+      const legacyFile = files[LEGACY_GIST_FILENAME]
+      if (legacyFile) {
+        const legacyRaw = await readGistFileContent(legacyFile)
+        const legacyPayload = JSON.parse(legacyRaw) as AppSavePayload
+        return { manifest: null, saves: {}, legacyPayload }
+      }
+
+      return null
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error)
       console.error('Gist Pull Error:', msg)
@@ -152,28 +216,100 @@ export const useSyncStore = defineStore('sync', () => {
     }
   }
 
-  async function pushToGist(payload: AppSavePayload): Promise<boolean> {
+  function buildManifestObject(allProfiles: ProfileMeta[], activeProfileId: string): GistManifest {
+    const profileMap: Record<string, ProfileMeta> = {}
+    allProfiles.forEach((p) => {
+      profileMap[p.id] = p
+    })
+    return {
+      version: 2,
+      updatedAt: Date.now(),
+      deviceId: deviceId.value,
+      activeProfileId,
+      profiles: profileMap,
+    }
+  }
+
+  function buildInitialGistFiles(
+    allProfiles: ProfileMeta[],
+    saves: Record<string, AppSavePayload>,
+    activeProfileId: string,
+  ): Record<string, { content: string }> {
+    const manifest = buildManifestObject(allProfiles, activeProfileId)
+    const files: Record<string, { content: string }> = {
+      [MANIFEST_FILENAME]: { content: JSON.stringify(manifest, null, 2) },
+    }
+    for (const profile of allProfiles) {
+      if (profile.deletedAt) continue
+      const save = saves[profile.id]
+      if (save) {
+        files[getProfileFilename(profile.id)] = { content: JSON.stringify(save) }
+      }
+    }
+    return files
+  }
+
+  /**
+   * Partial PATCH: Pushes ONLY `manifest.json` + dirty/deleted `profile_<id>.json` files.
+   * Untouched profiles in the Gist are left completely untouched on GitHub's servers.
+   */
+  async function pushFilesToGist(
+    allProfiles: ProfileMeta[],
+    activeProfileId: string,
+    dirtySaves: Record<string, AppSavePayload>,
+    deletedProfileIds: string[] = [],
+    removeLegacyFile = false,
+  ): Promise<boolean> {
     if (!githubToken.value || !gistId.value) return false
 
-    const payloadString = JSON.stringify(payload)
+    const filesPayload: Record<string, { content: string } | null> = {}
+    let hasChanges = false
 
-    // OPTIMIZATION: Skip the PATCH request if the data hasn't mutated
-    if (lastSyncedCloudState.value === payloadString) {
-      return true
+    for (const [profileId, payload] of Object.entries(dirtySaves)) {
+      const fname = getProfileFilename(profileId)
+      const content = JSON.stringify(payload)
+      if (lastSyncedHashes.value[fname] !== content) {
+        filesPayload[fname] = { content }
+        hasChanges = true
+      }
     }
+
+    for (const deletedId of deletedProfileIds) {
+      const fname = getProfileFilename(deletedId)
+      filesPayload[fname] = null
+      delete lastSyncedHashes.value[fname]
+      hasChanges = true
+    }
+
+    if (removeLegacyFile) {
+      filesPayload[LEGACY_GIST_FILENAME] = null
+      hasChanges = true
+    }
+
+    const manifest = buildManifestObject(allProfiles, activeProfileId)
+    const manifestContent = JSON.stringify(manifest, null, 2)
+
+    // Compare manifest ignoring volatile top-level updatedAt if no profile files changed
+    if (!hasChanges && lastSyncedHashes.value[MANIFEST_FILENAME]) {
+      try {
+        const prev = JSON.parse(lastSyncedHashes.value[MANIFEST_FILENAME]) as GistManifest
+        if (
+          JSON.stringify(prev.profiles) === JSON.stringify(manifest.profiles) &&
+          prev.activeProfileId === manifest.activeProfileId
+        ) {
+          return true
+        }
+      } catch {
+        // Proceed with update
+      }
+    }
+
+    filesPayload[MANIFEST_FILENAME] = { content: manifestContent }
 
     isSyncing.value = true
     syncError.value = null
 
     try {
-      const requestBody = {
-        files: {
-          [GIST_FILENAME]: {
-            content: payloadString,
-          },
-        },
-      }
-
       const response = await fetch(`https://api.github.com/gists/${gistId.value}`, {
         method: 'PATCH',
         headers: {
@@ -181,12 +317,16 @@ export const useSyncStore = defineStore('sync', () => {
           Accept: 'application/vnd.github.v3+json',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify(requestBody),
+        body: JSON.stringify({ files: filesPayload }),
       })
 
       if (!response.ok) throw new Error(`GitHub API Error: ${response.status}`)
 
-      lastSyncedCloudState.value = payloadString
+      Object.entries(filesPayload).forEach(([fname, val]) => {
+        if (val && typeof val.content === 'string') {
+          lastSyncedHashes.value[fname] = val.content
+        }
+      })
       return true
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error)
@@ -196,6 +336,10 @@ export const useSyncStore = defineStore('sync', () => {
     } finally {
       isSyncing.value = false
     }
+  }
+
+  function invalidateSyncCache() {
+    lastSyncedHashes.value = {}
   }
 
   return {
@@ -209,8 +353,9 @@ export const useSyncStore = defineStore('sync', () => {
     findOrCreateSyncGist,
     setCredentials,
     clearCredentials,
-    pullFromGist,
-    pushToGist,
-    lastSyncedCloudState,
+    pullWorkspaceFromGist,
+    buildInitialGistFiles,
+    pushFilesToGist,
+    invalidateSyncCache,
   }
 })

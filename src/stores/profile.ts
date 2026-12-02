@@ -1,0 +1,529 @@
+import { defineStore } from 'pinia'
+import { ref, computed } from 'vue'
+import { useCharacterStore } from './character'
+import { useRankStore } from './rank'
+import { useSyncStore, type CloudWorkspaceResult } from './sync'
+import { pickKeys } from '@/utils/io'
+import { CHARACTER_KEYS } from '@/types/character'
+import {
+  AppMode,
+  DEFAULT_TIER_CONFIG,
+  type AppSavePayload,
+  type ProfileMeta,
+  type WorkspaceBackupPayload,
+} from '@/types/app'
+import {
+  ACTIVE_PROFILE_STORAGE_KEY,
+  buildWorkspaceBackup,
+  ensureInitialDatabase,
+  extractPreviewImages,
+  getAllProfileMetas,
+  getProfileSave,
+  restoreWorkspaceBackup,
+  saveProfileRecord,
+  tombstoneProfileRecord,
+  hardDeleteProfileRecord,
+} from '@/utils/db'
+
+export const useProfileStore = defineStore('profiles', () => {
+  const characterStore = useCharacterStore()
+  const rankStore = useRankStore()
+  const syncStore = useSyncStore()
+
+  // --- State ---
+  const allProfiles = ref<ProfileMeta[]>([])
+  const activeProfileId = ref<string>('')
+  const isHydrating = ref<boolean>(true)
+  const isReady = ref<boolean>(false)
+
+  // --- Getters ---
+  const profiles = computed(() =>
+    allProfiles.value.filter((p) => !p.deletedAt).sort((a, b) => b.updatedAt - a.updatedAt),
+  )
+
+  const activeProfile = computed(
+    () => profiles.value.find((p) => p.id === activeProfileId.value) ?? profiles.value[0] ?? null,
+  )
+
+  // --- Core Payload Builders ---
+  function buildCurrentSavePayload(timestamp = Date.now()): AppSavePayload {
+    return {
+      appState: {
+        rankingInProgress: rankStore.isRankingInProgress,
+        activeMode: rankStore.mode,
+      },
+      characters: characterStore.characters.map((char) => pickKeys(char, CHARACTER_KEYS)),
+      tierConfig: JSON.parse(JSON.stringify(characterStore.tierConfig)),
+      metadata: {
+        timestamp,
+        deviceId: syncStore.deviceId,
+      },
+    }
+  }
+
+  function applyPayloadToStores(payload?: AppSavePayload | null) {
+    isHydrating.value = true
+    try {
+      // 1. Cleanly reset the transient session state from the previous profile
+      rankStore.resetSessionState()
+      characterStore.searchQuery = ''
+      characterStore.isFlagMode = false
+
+      if (!payload) {
+        characterStore.characters = []
+        characterStore.tierConfig = JSON.parse(JSON.stringify(DEFAULT_TIER_CONFIG))
+        return
+      }
+
+      // 2. Hydrate TierConfig & Characters
+      characterStore.tierConfig = payload.tierConfig?.length
+        ? JSON.parse(JSON.stringify(payload.tierConfig))
+        : JSON.parse(JSON.stringify(DEFAULT_TIER_CONFIG))
+
+      const chars = payload.characters || []
+      if (chars.length > 0) {
+        characterStore.updateAll(chars)
+      } else {
+        characterStore.characters = []
+      }
+
+      // 3. Restore Ranking Mode if applicable
+      const savedMode = payload.appState?.activeMode ?? AppMode.Edit
+      if (savedMode === AppMode.RankFinite && characterStore.unskippedCharacters.length >= 2) {
+        rankStore.mode = AppMode.RankFinite
+        rankStore.resumeRankMode()
+      } else if (savedMode === AppMode.Endless && characterStore.unskippedCharacters.length >= 2) {
+        rankStore.startEndlessRank()
+      } else {
+        rankStore.mode = AppMode.Edit
+      }
+    } finally {
+      isHydrating.value = false
+    }
+  }
+
+  // --- Initialization ---
+  async function initializeProfiles(): Promise<AppSavePayload | undefined> {
+    isHydrating.value = true
+    const { profiles: loadedMetas, activeProfileId: initialId } = await ensureInitialDatabase(
+      syncStore.deviceId,
+    )
+    allProfiles.value = loadedMetas
+    activeProfileId.value = initialId
+
+    const activePayload = await getProfileSave(initialId)
+    applyPayloadToStores(activePayload)
+    isReady.value = true
+    return activePayload
+  }
+
+  // --- Persistence ---
+  async function persistActiveProfile(timestamp = Date.now()): Promise<AppSavePayload | null> {
+    if (isHydrating.value || !activeProfileId.value) return null
+
+    const currentMeta = allProfiles.value.find((p) => p.id === activeProfileId.value)
+    if (!currentMeta || currentMeta.deletedAt) return null
+
+    const payload = buildCurrentSavePayload(timestamp)
+    const updatedMeta: ProfileMeta = {
+      ...currentMeta,
+      characterCount: payload.characters.length,
+      previewImages: extractPreviewImages(payload),
+      updatedAt: timestamp,
+    }
+
+    const idx = allProfiles.value.findIndex((p) => p.id === updatedMeta.id)
+    if (idx !== -1) {
+      allProfiles.value[idx] = updatedMeta
+    }
+
+    await saveProfileRecord(updatedMeta, payload)
+    return payload
+  }
+
+  async function syncActiveProfileToCloud(): Promise<void> {
+    if (!syncStore.githubToken || !syncStore.gistId || !activeProfileId.value) return
+    const payload = await getProfileSave(activeProfileId.value)
+    if (!payload) return
+
+    await syncStore.pushFilesToGist(allProfiles.value, activeProfileId.value, {
+      [activeProfileId.value]: payload,
+    })
+  }
+
+  async function pushEntireWorkspaceToCloud(removeLegacyFile = false): Promise<void> {
+    if (!syncStore.githubToken || !syncStore.gistId) return
+    const saves: Record<string, AppSavePayload> = {}
+    const deletedIds: string[] = []
+
+    for (const meta of allProfiles.value) {
+      if (meta.deletedAt) {
+        deletedIds.push(meta.id)
+      } else {
+        const s = await getProfileSave(meta.id)
+        if (s) saves[meta.id] = s
+      }
+    }
+
+    await syncStore.pushFilesToGist(
+      allProfiles.value,
+      activeProfileId.value,
+      saves,
+      deletedIds,
+      removeLegacyFile,
+    )
+  }
+
+  // --- Profile CRUD Operations ---
+  async function switchProfile(targetId: string): Promise<boolean> {
+    if (targetId === activeProfileId.value) return true
+    const targetMeta = profiles.value.find((p) => p.id === targetId)
+    if (!targetMeta) return false
+
+    // Flush outgoing profile first
+    await persistActiveProfile()
+
+    activeProfileId.value = targetId
+    localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, targetId)
+
+    const targetSave = await getProfileSave(targetId)
+    applyPayloadToStores(targetSave)
+    return true
+  }
+
+  async function createProfile(name: string, seedPayload?: AppSavePayload): Promise<ProfileMeta> {
+    await persistActiveProfile()
+
+    const now = Date.now()
+    const newId = crypto.randomUUID()
+    const payload: AppSavePayload = seedPayload ?? {
+      appState: { rankingInProgress: false, activeMode: AppMode.Edit },
+      characters: [],
+      tierConfig: JSON.parse(JSON.stringify(DEFAULT_TIER_CONFIG)),
+      metadata: { timestamp: now, deviceId: syncStore.deviceId },
+    }
+
+    const newMeta: ProfileMeta = {
+      id: newId,
+      name: name.trim() || 'Untitled Profile',
+      characterCount: payload.characters.length,
+      previewImages: extractPreviewImages(payload),
+      createdAt: now,
+      updatedAt: now,
+    }
+
+    allProfiles.value.push(newMeta)
+    await saveProfileRecord(newMeta, payload)
+
+    activeProfileId.value = newId
+    localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, newId)
+    applyPayloadToStores(payload)
+
+    if (syncStore.githubToken && syncStore.gistId) {
+      void syncStore.pushFilesToGist(allProfiles.value, activeProfileId.value, { [newId]: payload })
+    }
+
+    return newMeta
+  }
+
+  async function duplicateProfile(sourceId: string, newName?: string): Promise<ProfileMeta | null> {
+    if (sourceId === activeProfileId.value) {
+      await persistActiveProfile()
+    }
+    const sourceMeta = profiles.value.find((p) => p.id === sourceId)
+    const sourceSave = await getProfileSave(sourceId)
+    if (!sourceMeta || !sourceSave) return null
+
+    const clonedSave: AppSavePayload = JSON.parse(JSON.stringify(sourceSave))
+    clonedSave.metadata = {
+      timestamp: Date.now(),
+      deviceId: syncStore.deviceId,
+    }
+    clonedSave.appState = { rankingInProgress: false, activeMode: AppMode.Edit }
+
+    return createProfile(newName?.trim() || `${sourceMeta.name} (Copy)`, clonedSave)
+  }
+
+  async function renameProfile(targetId: string, newName: string): Promise<boolean> {
+    const trimmed = newName.trim()
+    if (!trimmed) return false
+
+    const meta = allProfiles.value.find((p) => p.id === targetId && !p.deletedAt)
+    if (!meta) return false
+
+    meta.name = trimmed
+    meta.updatedAt = Date.now()
+    await saveProfileRecord(meta)
+
+    if (syncStore.githubToken && syncStore.gistId) {
+      void syncStore.pushFilesToGist(allProfiles.value, activeProfileId.value, {})
+    }
+    return true
+  }
+
+  async function deleteProfile(targetId: string): Promise<boolean> {
+    const exists = allProfiles.value.some((p) => p.id === targetId && !p.deletedAt)
+    if (!exists) return false
+
+    const isCloudConnected = !!(syncStore.githubToken && syncStore.gistId)
+
+    if (isCloudConnected) {
+      const tombstoned = await tombstoneProfileRecord(targetId)
+      if (!tombstoned) return false
+
+      const idx = allProfiles.value.findIndex((p) => p.id === targetId)
+      if (idx !== -1) {
+        allProfiles.value[idx] = tombstoned
+      }
+    } else {
+      await hardDeleteProfileRecord(targetId)
+      allProfiles.value = allProfiles.value.filter((p) => p.id !== targetId)
+    }
+
+    // If the user deleted their only remaining profile, spin up a clean replacement
+    if (profiles.value.length === 0) {
+      await createProfile('Main Roster')
+    } else if (activeProfileId.value === targetId) {
+      const nextProfile = profiles.value[0]!
+      activeProfileId.value = nextProfile.id
+      localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, nextProfile.id)
+      const nextSave = await getProfileSave(nextProfile.id)
+      applyPayloadToStores(nextSave)
+    }
+
+    if (isCloudConnected) {
+      void syncStore.pushFilesToGist(allProfiles.value, activeProfileId.value, {}, [targetId])
+    }
+
+    return true
+  }
+
+  // --- Workspace Export / Import ---
+  async function exportWorkspace(): Promise<WorkspaceBackupPayload> {
+    await persistActiveProfile()
+    return buildWorkspaceBackup(syncStore.deviceId, activeProfileId.value)
+  }
+
+  async function importWorkspace(backup: WorkspaceBackupPayload): Promise<void> {
+    isHydrating.value = true
+    await restoreWorkspaceBackup(backup)
+    allProfiles.value = await getAllProfileMetas()
+
+    const preferred =
+      profiles.value.find((p) => p.id === backup.activeProfileId) ?? profiles.value[0]
+
+    if (preferred) {
+      activeProfileId.value = preferred.id
+      localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, preferred.id)
+      const save = await getProfileSave(preferred.id)
+      applyPayloadToStores(save)
+    } else {
+      isHydrating.value = false
+      await createProfile('Main Roster')
+    }
+
+    if (syncStore.githubToken && syncStore.gistId) {
+      syncStore.invalidateSyncCache()
+      await pushEntireWorkspaceToCloud()
+    }
+  }
+
+  /**
+   * Reconciles a multi-file Cloud Gist against local IndexedDB per-profile.
+   */
+  async function reconcileCloudWorkspace(
+    cloud: CloudWorkspaceResult,
+    resolveConflict: (conflicts: string[]) => Promise<boolean>,
+  ): Promise<'pulled' | 'pushed' | 'merged' | 'noop'> {
+    // Handle Legacy v1 single-file Gist upgrade
+    if (!cloud.manifest && cloud.legacyPayload) {
+      const currentSave = await getProfileSave(activeProfileId.value)
+      const localEmpty = !currentSave || currentSave.characters.length === 0
+
+      if (localEmpty) {
+        const now = cloud.legacyPayload.metadata?.timestamp || Date.now()
+        const activeMeta = activeProfile.value!
+        activeMeta.characterCount = cloud.legacyPayload.characters?.length || 0
+        activeMeta.previewImages = extractPreviewImages(cloud.legacyPayload)
+        activeMeta.updatedAt = now
+        await saveProfileRecord(activeMeta, cloud.legacyPayload)
+        applyPayloadToStores(cloud.legacyPayload)
+        await pushEntireWorkspaceToCloud(true)
+        return 'pulled'
+      }
+
+      const useCloud = await resolveConflict(['Legacy Cloud Save vs Local Profile'])
+      if (useCloud) {
+        const activeMeta = activeProfile.value!
+        activeMeta.characterCount = cloud.legacyPayload.characters?.length || 0
+        activeMeta.previewImages = extractPreviewImages(cloud.legacyPayload)
+        activeMeta.updatedAt = Date.now()
+        await saveProfileRecord(activeMeta, cloud.legacyPayload)
+        applyPayloadToStores(cloud.legacyPayload)
+        await pushEntireWorkspaceToCloud(true)
+        return 'pulled'
+      } else {
+        await pushEntireWorkspaceToCloud(true)
+        return 'pushed'
+      }
+    }
+
+    if (!cloud.manifest) return 'noop'
+
+    const cloudProfiles = cloud.manifest.profiles || {}
+    const localMap = new Map(allProfiles.value.map((p) => [p.id, p]))
+    const conflictNames: string[] = []
+
+    // Detect cross-device conflicts where cloud is newer on an existing non-empty local profile
+    for (const [id, cMeta] of Object.entries(cloudProfiles)) {
+      const lMeta = localMap.get(id)
+      if (!lMeta) continue
+      if (cMeta.updatedAt > lMeta.updatedAt && cloud.manifest.deviceId !== syncStore.deviceId) {
+        if (lMeta.characterCount > 0) {
+          conflictNames.push(cMeta.name || lMeta.name)
+        }
+      }
+    }
+
+    let acceptCloudOnConflict = true
+    if (conflictNames.length > 0) {
+      acceptCloudOnConflict = await resolveConflict(conflictNames)
+    }
+
+    const dirtyLocalToPush: Record<string, AppSavePayload> = {}
+    const deletedLocalToPush: string[] = []
+    let activeProfileUpdatedFromCloud = false
+
+    // 1. Evaluate all profiles in Cloud Manifest
+    for (const [id, cMeta] of Object.entries(cloudProfiles)) {
+      const lMeta = localMap.get(id)
+
+      if (!lMeta) {
+        // Brand-new profile from another device
+        if (cMeta.deletedAt) {
+          await saveProfileRecord(cMeta)
+        } else if (cloud.saves[id]) {
+          await saveProfileRecord(cMeta, cloud.saves[id])
+        }
+        continue
+      }
+
+      if (cMeta.deletedAt && (!lMeta.deletedAt || cMeta.deletedAt > lMeta.updatedAt)) {
+        if (acceptCloudOnConflict || cloud.manifest.deviceId === syncStore.deviceId) {
+          await tombstoneProfileRecord(id)
+        } else {
+          const lSave = await getProfileSave(id)
+          if (lSave) dirtyLocalToPush[id] = lSave
+        }
+        continue
+      }
+
+      if (cMeta.updatedAt > lMeta.updatedAt) {
+        if (
+          acceptCloudOnConflict ||
+          cloud.manifest.deviceId === syncStore.deviceId ||
+          lMeta.characterCount === 0
+        ) {
+          const cSave = cloud.saves[id]
+          if (cSave) {
+            await saveProfileRecord(cMeta, cSave)
+            if (id === activeProfileId.value) activeProfileUpdatedFromCloud = true
+          }
+        } else {
+          lMeta.updatedAt = Date.now()
+          const lSave = await getProfileSave(id)
+          if (lSave) {
+            lSave.metadata.timestamp = lMeta.updatedAt
+            await saveProfileRecord(lMeta, lSave)
+            dirtyLocalToPush[id] = lSave
+          }
+        }
+      } else if (lMeta.updatedAt > cMeta.updatedAt) {
+        if (lMeta.deletedAt) {
+          deletedLocalToPush.push(id)
+        } else {
+          const lSave = await getProfileSave(id)
+          if (lSave) dirtyLocalToPush[id] = lSave
+        }
+      }
+    }
+
+    // 2. Any local-only profiles not yet in Cloud Manifest get pushed up
+    for (const lMeta of allProfiles.value) {
+      if (!cloudProfiles[lMeta.id]) {
+        if (lMeta.deletedAt) {
+          deletedLocalToPush.push(lMeta.id)
+        } else {
+          const lSave = await getProfileSave(lMeta.id)
+          if (lSave) dirtyLocalToPush[lMeta.id] = lSave
+        }
+      }
+    }
+
+    // Reload merged metadata state
+    allProfiles.value = await getAllProfileMetas()
+
+    // Ensure activeProfileId still points to a live profile
+    if (!profiles.value.some((p) => p.id === activeProfileId.value)) {
+      const fallback =
+        profiles.value.find((p) => p.id === cloud.manifest?.activeProfileId) ?? profiles.value[0]
+      if (fallback) {
+        activeProfileId.value = fallback.id
+        localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, fallback.id)
+        activeProfileUpdatedFromCloud = true
+      } else {
+        await createProfile('Main Roster')
+      }
+    }
+
+    // If current local profile was empty and cloud brought in a populated active profile, switch to it
+    const currentActive = activeProfile.value
+    if (
+      currentActive &&
+      currentActive.characterCount === 0 &&
+      cloud.manifest.activeProfileId &&
+      profiles.value.some((p) => p.id === cloud.manifest!.activeProfileId && p.characterCount > 0)
+    ) {
+      activeProfileId.value = cloud.manifest.activeProfileId
+      localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, activeProfileId.value)
+      activeProfileUpdatedFromCloud = true
+    }
+
+    if (activeProfileUpdatedFromCloud) {
+      const freshSave = await getProfileSave(activeProfileId.value)
+      applyPayloadToStores(freshSave)
+    }
+
+    if (Object.keys(dirtyLocalToPush).length > 0 || deletedLocalToPush.length > 0) {
+      await syncStore.pushFilesToGist(
+        allProfiles.value,
+        activeProfileId.value,
+        dirtyLocalToPush,
+        deletedLocalToPush,
+      )
+      return activeProfileUpdatedFromCloud ? 'merged' : 'pushed'
+    }
+
+    return activeProfileUpdatedFromCloud ? 'pulled' : 'noop'
+  }
+
+  return {
+    allProfiles,
+    profiles,
+    activeProfileId,
+    activeProfile,
+    isHydrating,
+    isReady,
+    initializeProfiles,
+    persistActiveProfile,
+    syncActiveProfileToCloud,
+    switchProfile,
+    createProfile,
+    duplicateProfile,
+    renameProfile,
+    deleteProfile,
+    exportWorkspace,
+    importWorkspace,
+    reconcileCloudWorkspace,
+  }
+})

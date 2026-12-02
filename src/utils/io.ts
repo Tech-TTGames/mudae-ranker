@@ -1,6 +1,6 @@
 import { rating } from 'openskill'
-import type { Character } from '@/types/character'
-import type { AppSavePayload, TierConfig } from '@/types/app'
+import { CHARACTER_KEYS, type Character } from '@/types/character'
+import type { AppSavePayload, TierConfig, WorkspaceBackupPayload } from '@/types/app'
 import { AppMode } from '@/types/app'
 
 /**
@@ -8,33 +8,46 @@ import { AppMode } from '@/types/app'
  * by returning a new object strictly matching the provided keys.
  */
 export function pickKeys<T, K extends keyof T>(obj: T, keys: readonly K[]): Pick<T, K> {
-  const result = {} as Pick<T, K>;
+  const result = {} as Pick<T, K>
 
   keys.forEach((key) => {
     if (obj[key] !== undefined) {
-      result[key] = obj[key];
+      result[key] = obj[key]
     }
-  });
+  })
 
-  return result;
+  return result
+}
+
+export function isWorkspaceBackup(data: unknown): data is WorkspaceBackupPayload {
+  return (
+    typeof data === 'object' &&
+    data !== null &&
+    'type' in data &&
+    (data as WorkspaceBackupPayload).type === 'mudae-ranker-workspace' &&
+    Array.isArray((data as WorkspaceBackupPayload).profiles) &&
+    typeof (data as WorkspaceBackupPayload).saves === 'object'
+  )
 }
 
 /**
  * PARSE & IMPORT
- * Parses JSON into an AppSavePayload or Character[], or cleans raw Mudae Discord text into Characters.
+ * Parses JSON into a WorkspaceBackupPayload, AppSavePayload, or Character[],
+ * or cleans raw Mudae Discord text into Characters.
  */
 export function parseImportData(
   rawData: string,
   isMerge = false,
-): Partial<AppSavePayload> | Character[] {
+): WorkspaceBackupPayload | Partial<AppSavePayload> | Character[] {
   // 1. Attempt JSON Parse First
   try {
     const parsed = JSON.parse(rawData)
 
-    // Handle legacy/simplified array imports or full AppSavePayload
-    if (Array.isArray(parsed)) {
+    if (isWorkspaceBackup(parsed)) {
+      return parsed
+    } else if (Array.isArray(parsed)) {
       return parsed as Character[]
-    } else if (parsed.characters) {
+    } else if (parsed && Array.isArray(parsed.characters)) {
       return parsed as Partial<AppSavePayload>
     }
   } catch {
@@ -97,21 +110,25 @@ export function parseImportData(
       const characterName = originalName.replace(/(?: \([A-Z]+\))?/gi, '').trim()
 
       // Calculate OpenSkill seed values to preserve list sequence
-      // Use a zero-sum centered distribution to map the manual list into a safe probability space.
-      const MAX_SPREAD = 10.0; // Determines the max deviation from 25.0 (e.g., boundaries of 15.0 and 35.0)
+      // Use a zero-sum-centered distribution to map the manual list into a safe probability space.
+      // Determines the max deviation from 25.0 (e.g., boundaries of 15.0 and 35.0)
+      const MAX_SPREAD = 10.0
 
       // Calculate a normalized position between -1.0 (bottom of list) and 1.0 (top of list)
-      const normalizedPosition = totalCharactersToImport > 1
-          ? ((totalCharactersToImport - 1 - globalImportIndex) / (totalCharactersToImport - 1)) * 2 - 1
-          : 0;
+      const normalizedPosition =
+        totalCharactersToImport > 1
+          ? ((totalCharactersToImport - 1 - globalImportIndex) / (totalCharactersToImport - 1)) *
+              2 -
+            1
+          : 0
 
       // The offset is now perfectly balanced. Half the characters gain mu, half lose mu.
       // The global average remains exactly 25.0, respecting the Bayesian prior.
-      const rankOffset = shouldSeedRanks ? (normalizedPosition * MAX_SPREAD) : 0;
-      const startingMu = 25.0 + rankOffset;
+      const rankOffset = shouldSeedRanks ? normalizedPosition * MAX_SPREAD : 0
+      const startingMu = 25.0 + rankOffset
 
       // Assign a tighter uncertainty to manually seeded lists since the user already established confidence
-      const startingSigma = shouldSeedRanks ? 2.0 : 8.333;
+      const startingSigma = shouldSeedRanks ? 2.0 : 8.333
 
       globalImportIndex++
 
@@ -141,10 +158,19 @@ export function parseImportData(
   return extractedCharacters
 }
 
+export function slugifyFilename(name: string): string {
+  return (
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'profile'
+  )
+}
+
 /**
  * Helper to trigger a browser file download for any JSON blob.
  */
-function downloadJsonFile(data: unknown, filename: string) {
+export function downloadJsonFile(data: unknown, filename: string) {
   const dataStr = JSON.stringify(data, null, 2)
   const blob = new Blob([dataStr], { type: 'application/json' })
   const url = URL.createObjectURL(blob)
@@ -160,19 +186,20 @@ function downloadJsonFile(data: unknown, filename: string) {
 }
 
 /**
- * SIMPLIFIED EXPORT
- * Serializes only the character array to a JSON file.
+ * TIER 1: SIMPLIFIED CHARACTERS EXPORT
+ * Serializes a sanitized Character[] array only.
  */
 export function exportCharactersToJson(
   characters: Character[],
   filename = 'mudae-characters.json',
 ) {
-  downloadJsonFile(characters, filename)
+  const sanitized = characters.map((c) => pickKeys(c, CHARACTER_KEYS))
+  downloadJsonFile(sanitized, filename)
 }
 
 /**
- * FULL EXPORT
- * Serializes the full application save payload (state, characters, tiers, metadata).
+ * TIER 2: FULL PROFILE EXPORT
+ * Serializes the full active profile save payload (appState, sanitized characters, tierConfig, metadata).
  */
 export function exportFullAppStateToJson(
   characters: Character[],
@@ -180,14 +207,14 @@ export function exportFullAppStateToJson(
   rankingInProgress: boolean,
   tierConfig: TierConfig[],
   deviceId: string,
-  filename = 'mudae-rank-export.json',
+  filename = 'mudae-profile-export.json',
 ) {
   const exportData: AppSavePayload = {
     appState: {
       rankingInProgress,
       activeMode,
     },
-    characters,
+    characters: characters.map((c) => pickKeys(c, CHARACTER_KEYS)),
     tierConfig,
     metadata: {
       timestamp: Date.now(),
@@ -196,6 +223,17 @@ export function exportFullAppStateToJson(
   }
 
   downloadJsonFile(exportData, filename)
+}
+
+/**
+ * TIER 3: FULL WORKSPACE EXPORT
+ * Serializes every profile and save in IndexedDB into a single master backup JSON.
+ */
+export function exportWorkspaceToJson(
+  workspace: WorkspaceBackupPayload,
+  filename = 'mudae-workspace-backup.json',
+) {
+  downloadJsonFile(workspace, filename)
 }
 
 /**

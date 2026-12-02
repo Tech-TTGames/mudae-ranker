@@ -181,49 +181,49 @@ export const useRankStore = defineStore('rank', () => {
   }
 
   function nextPlacementMatch(): boolean {
-    const target = placementState.value.target;
-    if (!target || target.placementMatchesLeft <= 0) return nextPlacementTarget();
+    const target = placementState.value.target
+    if (!target || target.placementMatchesLeft <= 0) return nextPlacementTarget()
 
     const activeRoster = characterStore.unskippedCharacters.filter(
       (c) => c.id !== target.id && !placementState.value.queue.some((qc) => qc.id === c.id),
-    );
+    )
 
     if (activeRoster.length === 0) {
-      target.placementMatchesLeft = 0;
-      return nextPlacementTarget();
+      target.placementMatchesLeft = 0
+      return nextPlacementTarget()
     }
 
-    let candidates = activeRoster.filter((c) => !placementState.value.history.has(c.originalName));
+    let candidates = activeRoster.filter((c) => !placementState.value.history.has(c.originalName))
     if (candidates.length === 0) {
-      placementState.value.history.clear();
-      candidates = activeRoster;
+      placementState.value.history.clear()
+      candidates = activeRoster
     }
 
-    const targetRating = [rating({ mu: target.mu, sigma: target.sigma })];
+    const targetRating = [rating({ mu: target.mu, sigma: target.sigma })]
 
     // Bayesian Bisection: Find the candidate where P(win) is mathematically closest to 0.5
     candidates.sort((a, b) => {
-      const ratingA = [rating({ mu: a.mu, sigma: a.sigma })];
-      const ratingB = [rating({ mu: b.mu, sigma: b.sigma })];
+      const ratingA = [rating({ mu: a.mu, sigma: a.sigma })]
+      const ratingB = [rating({ mu: b.mu, sigma: b.sigma })]
 
       // Calculate predictive probabilities using OpenSkill's native models
-      const probTargetWinsA = predictWin([targetRating, ratingA])[0] ?? 0.5;
-      const probTargetWinsB = predictWin([targetRating, ratingB])[0] ?? 0.5;
+      const probTargetWinsA = predictWin([targetRating, ratingA])[0] ?? 0.5
+      const probTargetWinsB = predictWin([targetRating, ratingB])[0] ?? 0.5
 
       // Calculate Shannon entropy divergence from perfect uncertainty
-      const entropyA = Math.abs(0.5 - probTargetWinsA);
-      const entropyB = Math.abs(0.5 - probTargetWinsB);
+      const entropyA = Math.abs(0.5 - probTargetWinsA)
+      const entropyB = Math.abs(0.5 - probTargetWinsB)
 
-      return entropyA - entropyB; // Sort ascending; lowest difference from 0.5 is first
-    });
+      return entropyA - entropyB // Sort ascending; lowest difference from 0.5 is first
+    })
 
     // Pick from the top 3 most informative candidates to introduce slight stochasticity and prevent fatigue
-    const poolSize = Math.min(3, candidates.length);
-    const opponent = candidates[Math.floor(Math.random() * poolSize)];
+    const poolSize = Math.min(3, candidates.length)
+    const opponent = candidates[Math.floor(Math.random() * poolSize)]
 
-    if (!opponent) return false;
-    currentMatch.value = [target, opponent];
-    return true;
+    if (!opponent) return false
+    currentMatch.value = [target, opponent]
+    return true
   }
 
   // --- Actions: Swiss Engine ---
@@ -300,58 +300,58 @@ export const useRankStore = defineStore('rank', () => {
   }
 
   function nextEndlessMatch(): boolean {
-    const validChars = characterStore.unskippedCharacters;
+    const validChars = characterStore.unskippedCharacters
     if (validChars.length < 2) {
-      pauseRankMode();
-      return false;
+      pauseRankMode()
+      return false
     }
 
     // ACTIVE LEARNING PHASE 1: Prioritize characters who lack matches OR have high uncertainty (sigma)
     validChars.forEach((c) => {
-      if (typeof c.endlessMatches === 'undefined') c.endlessMatches = 0;
-    });
+      if (typeof c.endlessMatches === 'undefined') c.endlessMatches = 0
+    })
 
     validChars.sort((a, b) => {
-        const weightA = (a.endlessMatches || 0) - a.sigma;
-        const weightB = (b.endlessMatches || 0) - b.sigma;
-        return weightA - weightB; // Ascending: lowest matches and highest sigma goes first
-    });
+      const weightA = (a.endlessMatches || 0) - a.sigma
+      const weightB = (b.endlessMatches || 0) - b.sigma
+      return weightA - weightB // Ascending: lowest matches and highest sigma go first
+    })
 
-    const poolSizeLeft = Math.max(2, Math.min(15, Math.floor(validChars.length * 0.15)));
-    const charA = validChars[Math.floor(Math.random() * poolSizeLeft)];
-    if (!charA) return false;
+    const poolSizeLeft = Math.max(2, Math.min(15, Math.floor(validChars.length * 0.15)))
+    const charA = validChars[Math.floor(Math.random() * poolSizeLeft)]
+    if (!charA) return false
 
-    const candidates = validChars.filter((c) => c.id !== charA.id);
-    const ratingA = [rating({ mu: charA.mu, sigma: charA.sigma })];
+    const candidates = validChars.filter((c) => c.id !== charA.id)
+    const ratingA = [rating({ mu: charA.mu, sigma: charA.sigma })]
 
     // ACTIVE LEARNING PHASE 2: Balance match fairness with system entropy reduction
     candidates.sort((a, b) => {
-      const ratingCanA = [rating({ mu: a.mu, sigma: a.sigma })];
-      const ratingCanB = [rating({ mu: b.mu, sigma: b.sigma })];
+      const ratingCanA = [rating({ mu: a.mu, sigma: a.sigma })]
+      const ratingCanB = [rating({ mu: b.mu, sigma: b.sigma })]
 
       // Fairness evaluation (Surrogate for match quality)
-      const qualityA = predictDraw([ratingA, ratingCanA]);
-      const qualityB = predictDraw([ratingA, ratingCanB]);
+      const qualityA = predictDraw([ratingA, ratingCanA])
+      const qualityB = predictDraw([ratingA, ratingCanB])
 
-      const recencyA = recentMatchups.value.lastIndexOf(getMatchupSignature(charA, a));
-      const recencyB = recentMatchups.value.lastIndexOf(getMatchupSignature(charA, b));
-      const penaltyA = recencyA === -1 ? 0 : (recencyA + 1) * 10;
-      const penaltyB = recencyB === -1 ? 0 : (recencyB + 1) * 10;
+      const recencyA = recentMatchups.value.lastIndexOf(getMatchupSignature(charA, a))
+      const recencyB = recentMatchups.value.lastIndexOf(getMatchupSignature(charA, b))
+      const penaltyA = recencyA === -1 ? 0 : (recencyA + 1) * 10
+      const penaltyB = recencyB === -1 ? 0 : (recencyB + 1) * 10
 
       // By subtracting the candidate's sigma, we actively seek out noisy, volatile opponents
       // to map their true position in the hierarchy faster (lower weight is better).
-      const weightA = (1.0 - qualityA) + (a.endlessMatches || 0) * 2.0 + penaltyA - a.sigma;
-      const weightB = (1.0 - qualityB) + (b.endlessMatches || 0) * 2.0 + penaltyB - b.sigma;
+      const weightA = 1.0 - qualityA + (a.endlessMatches || 0) * 2.0 + penaltyA - a.sigma
+      const weightB = 1.0 - qualityB + (b.endlessMatches || 0) * 2.0 + penaltyB - b.sigma
 
-      return weightA - weightB;
-    });
+      return weightA - weightB
+    })
 
-    const rightPoolSize = Math.min(30, candidates.length);
-    const charB = candidates[Math.floor(Math.random() * rightPoolSize)];
-    if (!charB) return false;
+    const rightPoolSize = Math.min(30, candidates.length)
+    const charB = candidates[Math.floor(Math.random() * rightPoolSize)]
+    if (!charB) return false
 
-    currentMatch.value = [charA, charB];
-    return true;
+    currentMatch.value = [charA, charB]
+    return true
   }
 
   // --- Actions: Unified Resolution ---
@@ -371,7 +371,7 @@ export const useRankStore = defineStore('rank', () => {
 
     if (undoStack.value.length > 100) undoStack.value.shift()
 
-    // Mode specific histories
+    // Mode-specific histories
     if (mode.value === AppMode.Placement) {
       placementState.value.history.add(char2.originalName)
     } else if (mode.value === AppMode.RankFinite) {
@@ -484,6 +484,22 @@ export const useRankStore = defineStore('rank', () => {
     if (mode.value === AppMode.Endless) return nextEndlessMatch()
   }
 
+  // --- Actions: Reset ---
+  function resetSessionState() {
+    mode.value = AppMode.Edit
+    lastRankMode.value = null
+    currentMatch.value = [null, null]
+    recentMatchups.value = []
+    undoStack.value = []
+    swissHistory.value.clear()
+    placementState.value = {
+      active: false,
+      queue: [],
+      target: null,
+      history: new Set(),
+    }
+  }
+
   return {
     mode,
     currentMatch,
@@ -501,5 +517,6 @@ export const useRankStore = defineStore('rank', () => {
     resumeRankMode,
     skipParticipant,
     massInsert,
+    resetSessionState,
   }
 })

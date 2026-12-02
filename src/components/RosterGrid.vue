@@ -4,6 +4,7 @@ import { useDragAndDrop } from '@formkit/drag-and-drop/vue'
 import { handleEnd } from '@formkit/drag-and-drop'
 import { useCharacterStore } from '@/stores/character'
 import CharacterCard from './CharacterCard.vue'
+import type { Character } from '@/types/character'
 
 const characterStore = useCharacterStore()
 const filteredCards = ref<InstanceType<typeof CharacterCard>[]>([])
@@ -21,7 +22,7 @@ const [parentRef, characters] = useDragAndDrop(characterStore.characters, {
 
     // 2. Diff the newly sorted FormKit array against the original (untouched) Pinia store
     const oldIdsStr = characterStore.characters.map((c) => c.id).join(',')
-    const newIdsStr = characters.value.map((c) => c.id).join(',')
+    const newIdsStr = characters.value.map((c: Character) => c.id).join(',')
 
     if (newIdsStr !== oldIdsStr) {
       const newIds = newIdsStr.split(',')
@@ -64,7 +65,7 @@ const [parentRef, characters] = useDragAndDrop(characterStore.characters, {
         characterStore.updateAll([...characters.value])
       }
     }
-  }
+  },
 })
 const handleNavigate = (targetIndex: number, listType: 'filtered' | 'grid') => {
   // 1. Get the logical data array to find the true target
@@ -91,9 +92,9 @@ const handleNavigate = (targetIndex: number, listType: 'filtered' | 'grid') => {
 
 // 2. Sync External Pinia changes (Parses/Imports) INTO FormKit
 watch(
-  () => characterStore.characters.map((c) => c.id).join(','),
+  () => characterStore.characters.map((c: Character) => c.id).join(','),
   (newStoreIdsStr) => {
-    const uiIdsStr = characters.value.map((c) => c.id).join(',')
+    const uiIdsStr = characters.value.map((c: Character) => c.id).join(',')
     if (newStoreIdsStr !== uiIdsStr) {
       characters.value.splice(0, characters.value.length, ...characterStore.characters)
     }

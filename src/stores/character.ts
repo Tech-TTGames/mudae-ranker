@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { rating } from 'openskill'
-import { parseImportData } from '@/utils/io'
+import { parseImportData, isWorkspaceBackup } from '@/utils/io'
 import type { Character } from '@/types/character'
 import type { TierConfig } from '@/types/app'
 
@@ -112,7 +112,7 @@ export const useCharacterStore = defineStore('characters', () => {
       }
     }
 
-    // Brand new arrival
+    // Brand-new arrival
     characterData.placementMatchesLeft = characterData.skip ? 0 : 5
     characterData.flag = !characterData.skip
     const newChar = hydrateCharacter(characterData)
@@ -167,11 +167,12 @@ export const useCharacterStore = defineStore('characters', () => {
     if (c.sigma <= 0.1) {
       // Retain the current mu, which accurately reflects their position in the hierarchy.
       // Inject a moderate amount of standard deviation to thaw the parameter and permit future mobility.
-      const dynamicTau = 4.0; // Half of initial uncertainty (8.333 / 2)
-      c.sigma = Math.min(8.333, Math.sqrt((c.sigma ** 2) + (dynamicTau ** 2)));
+      // Half of initial uncertainty (8.333 / 2)
+      const dynamicTau = 4.0
+      c.sigma = Math.min(8.333, Math.sqrt(c.sigma ** 2 + dynamicTau ** 2))
 
       // Update the rating object
-      c.osRating = rating({ mu: c.mu, sigma: c.sigma });
+      c.osRating = rating({ mu: c.mu, sigma: c.sigma })
     }
   }
 
@@ -252,90 +253,81 @@ export const useCharacterStore = defineStore('characters', () => {
   }
 
   // --- Actions: Edit Mode Utilities ---
-
-  function getLowestMu(): number {
-    let lowest = 100.0
-    characters.value.forEach((c) => {
-      if (typeof c.mu === 'number' && c.mu < lowest) lowest = c.mu
-    })
-    return lowest === 100.0 ? 10.0 : lowest
-  }
-
   /**
    * Conditionally sanitizes and replanes the mathematical foundation of an imported dataset
    * if legacy rating inflation or variance collapse is detected, preserving ordinal intent.
    */
   function conditionallyReplaneRoster(characters: Character[], bypassDiagnostics = false) {
-    if (characters.length === 0) return;
+    if (characters.length === 0) return
 
     // 1. Diagnostics: Detect severe macroeconomic inflation or deflation
-    const globalMu = characters.reduce((sum, c) => sum + c.mu, 0) / characters.length;
-    const maxMu = Math.max(...characters.map((c) => c.mu));
-    const hasLegacyScore = characters.some((c) => 'score' in c && typeof c.score === 'number');
+    const globalMu = characters.reduce((sum, c) => sum + c.mu, 0) / characters.length
+    const maxMu = Math.max(...characters.map((c) => c.mu))
+    const hasLegacyScore = characters.some((c) => 'score' in c && typeof c.score === 'number')
 
     // Thresholds: Legacy score exists, global average drifted > 2 points, or mu exceeds 50
-    const isCorrupted = hasLegacyScore || Math.abs(globalMu - 25.0) > 2.0 || maxMu > 50.0;
+    const isCorrupted = hasLegacyScore || Math.abs(globalMu - 25.0) > 2.0 || maxMu > 50.0
 
-    if (!isCorrupted && !bypassDiagnostics) return;
+    if (!isCorrupted && !bypassDiagnostics) return
 
     if (hasLegacyScore) {
-      console.warn("Legacy score detected. Forcing replane to preserve ordinal hierarchy...");
+      console.warn('Legacy score detected. Forcing replane to preserve ordinal hierarchy...')
     } else {
-      console.warn("Legacy rating economy corruption detected. Re-planing ecosystem...");
+      console.warn('Legacy rating economy corruption detected. Re-planing ecosystem...')
     }
 
     if (bypassDiagnostics) {
-      console.warn("Diagnostics bypassed. Proceeding with re-planing.");
+      console.warn('Diagnostics bypassed. Proceeding with re-planing.')
     }
 
     // 2. Snapshot the user's intended ordinal hierarchy
     // Excludes LINKED characters (who derive stats dynamically), but INCLUDE SKIPPED characters
     // so their frozen ratings are also properly sanitized and centered.
-    const activeRoster = characters.filter((c) => !c.linkedTo);
-    activeRoster.sort((a: any, b: any) => {
+    type LegacyCharacter = Character & { score?: number }
+
+    const activeRoster = characters.filter((c) => !c.linkedTo) as LegacyCharacter[]
+    activeRoster.sort((a, b) => {
       if (hasLegacyScore && typeof b.score === 'number' && typeof a.score === 'number') {
-        return b.score - a.score;
+        return b.score - a.score
       }
-      return b.mu - a.mu;
-    });
+      return b.mu - a.mu
+    })
 
     // 3. Zero-Sum Redistribution (Mean Centering)
-    const MAX_SPREAD = 15.0; // Enforce safe boundaries between mu = 10.0 and mu = 40.0
-    const totalActive = activeRoster.length;
+    const MAX_SPREAD = 15.0 // Enforce safe boundaries between mu = 10.0 and mu = 40.0
+    const totalActive = activeRoster.length
 
     activeRoster.forEach((char, index) => {
       // Map the character to a normalized position between 1.0 (top) and -1.0 (bottom)
-      const normalizedPosition = totalActive > 1
-          ? ((totalActive - 1 - index) / (totalActive - 1)) * 2 - 1
-          : 0;
+      const normalizedPosition =
+        totalActive > 1 ? ((totalActive - 1 - index) / (totalActive - 1)) * 2 - 1 : 0
 
       // Assign a perfectly centered mu based on their ordinal position
-      char.mu = 25.0 + (normalizedPosition * MAX_SPREAD);
+      char.mu = 25.0 + normalizedPosition * MAX_SPREAD
 
       // 4. Normalize and Thaw Variance (Tau injection)
       // OpenSkill's natural bounds are ~1.5 (highly confident) to 8.333 (unranked)
-      const SIGMA_MIN = 1.5;
-      const SIGMA_MAX = 8.333;
+      const SIGMA_MIN = 1.5
+      const SIGMA_MAX = 8.333
 
       if (typeof char.sigma !== 'number' || isNaN(char.sigma)) {
-        char.sigma = SIGMA_MAX; // Failsafe for completely missing data
+        char.sigma = SIGMA_MAX // Failsafe for completely missing data
       } else {
         // Step A (Normalize): Clamp the existing sigma into the safe standard range
-        const normalizedSigma = Math.max(SIGMA_MIN, Math.min(SIGMA_MAX, char.sigma));
+        const normalizedSigma = Math.max(SIGMA_MIN, Math.min(SIGMA_MAX, char.sigma))
 
         // Step B (Thaw): Inject a flat 0.5 variance to promote mobility on their new mu
-        char.sigma = Math.min(SIGMA_MAX, normalizedSigma + 0.5);
+        char.sigma = Math.min(SIGMA_MAX, normalizedSigma + 0.5)
       }
 
       // Re-hydrate the native OpenSkill rating object
-      char.osRating = rating({ mu: char.mu, sigma: char.sigma });
+      char.osRating = rating({ mu: char.mu, sigma: char.sigma })
 
       if ('score' in char) {
-        delete char.score;
+        delete char.score
       }
-    });
+    })
   }
-
 
   function updateAll(newCharacters: Character[]) {
     characters.value = newCharacters.map((c) => {
@@ -354,11 +346,6 @@ export const useCharacterStore = defineStore('characters', () => {
     })
     conditionallyReplaneRoster(characters.value)
     reapplyLinks()
-  }
-
-  function addNewCharacter(character: Character) {
-    characters.value.push(character)
-    sortArray()
   }
 
   function absorbAdjacent(activeId: string, direction: number) {
@@ -514,36 +501,36 @@ export const useCharacterStore = defineStore('characters', () => {
   }
 
   function applyDragAndDropSort(oldIndex: number, newIndex: number) {
-    if (oldIndex === newIndex) return;
+    if (oldIndex === newIndex) return
 
-    const movedChar = characters.value[newIndex];
-    if (!movedChar) return;
+    const movedChar = characters.value[newIndex]
+    if (!movedChar) return
 
-    const prevChar = newIndex > 0 ? characters.value[newIndex - 1] : null;
-    const nextChar = newIndex < characters.value.length - 1 ? characters.value[newIndex + 1] : null;
+    const prevChar = newIndex > 0 ? characters.value[newIndex - 1] : null
+    const nextChar = newIndex < characters.value.length - 1 ? characters.value[newIndex + 1] : null
 
     // 1. Interpolate strictly within the mu space, completely ignoring sigma
-    let targetMu = 25.0;
+    let targetMu = 25.0
     if (prevChar && nextChar) {
-      targetMu = (prevChar.mu + nextChar.mu) / 2.0;
+      targetMu = (prevChar.mu + nextChar.mu) / 2.0
     } else if (nextChar) {
-      targetMu = nextChar.mu + 0.5; // Nominal upper boundary bump for rank 1
+      targetMu = nextChar.mu + 0.5 // Nominal upper boundary bump for rank 1
     } else if (prevChar) {
-      targetMu = prevChar.mu - 0.5; // Nominal lower boundary drop for last place
+      targetMu = prevChar.mu - 0.5 // Nominal lower boundary drop for last place
     }
 
     // 2. Safely apply the inferred mean derived from the surrounding environment
-    movedChar.mu = targetMu;
+    movedChar.mu = targetMu
 
     // 3. Inject Variance (Tau). The human manual intervention represents a disruption.
-    // We expand sigma via standard addition of variance to allow OpenSkill to re-verify later.
-    const varianceInjection = 1.5;
-    movedChar.sigma = Math.min(8.333, Math.sqrt((movedChar.sigma ** 2) + (varianceInjection ** 2)));
+    // We expand sigma via the standard addition of variance to allow OpenSkill to re-verify later.
+    const varianceInjection = 1.5
+    movedChar.sigma = Math.min(8.333, Math.sqrt(movedChar.sigma ** 2 + varianceInjection ** 2))
 
     // 4. Hydrate the correct OpenSkill object
-    movedChar.osRating = rating({ mu: movedChar.mu, sigma: movedChar.sigma });
+    movedChar.osRating = rating({ mu: movedChar.mu, sigma: movedChar.sigma })
 
-    reapplyLinks();
+    reapplyLinks()
   }
 
   // --- Actions: Parser ---
@@ -552,8 +539,11 @@ export const useCharacterStore = defineStore('characters', () => {
 
     const mergeMode = characters.value.length > 0
 
-    // 1. Let utility parse with awareness of existing state
+    // 1. Let utility parse with awareness of the existing state
     const parsedResult = parseImportData(inputText, mergeMode)
+    if (isWorkspaceBackup(parsedResult)) {
+      return
+    }
 
     // 2. Extract character array
     let charsToImport: Character[] = []
@@ -561,11 +551,14 @@ export const useCharacterStore = defineStore('characters', () => {
       charsToImport = parsedResult
     } else if (parsedResult.characters) {
       charsToImport = parsedResult.characters
+      if (!mergeMode && parsedResult.tierConfig) {
+        tierConfig.value = parsedResult.tierConfig
+      }
     }
 
     if (charsToImport.length === 0) return
 
-    // 3. Merge or override existing roster
+    // 3. Merge or override an existing roster
     if (mergeMode) {
       charsToImport.forEach((c: Partial<Character>) => mergeCharacter(c))
     } else {
@@ -623,9 +616,7 @@ export const useCharacterStore = defineStore('characters', () => {
     massEditNotes,
     massLinkAfter,
     massResetMatchCounts,
-    getLowestMu,
     updateAll,
-    addNewCharacter,
     absorbAdjacent,
     reapplyLinks,
     applyDragAndDropSort,

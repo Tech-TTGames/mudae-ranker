@@ -335,7 +335,6 @@ const handleDelete = async () => {
   object-fit: cover;
   pointer-events: none;
   -webkit-user-drag: none;
-  user-drag: none;
   user-select: none;
   display: block;
 }
@@ -484,7 +483,7 @@ const handleDelete = async () => {
   font-size: 0.7rem;
   color: #949ba4;
   text-transform: uppercase;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.05em;
 }
 .card-text-input {
   width: 100%;
