@@ -24,6 +24,8 @@ export function useAppBoot() {
     appState: {
       rankingInProgress: rankStore.isRankingInProgress,
       activeMode: rankStore.mode,
+      lastRankMode: rankStore.lastRankMode,
+      maxSwissRounds: rankStore.maxSwissRounds,
     },
     characters: characterStore.characters.map((char) => pickKeys(char, CHARACTER_KEYS)),
     tierConfig: characterStore.tierConfig,

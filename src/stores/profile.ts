@@ -51,6 +51,8 @@ export const useProfileStore = defineStore('profiles', () => {
       appState: {
         rankingInProgress: rankStore.isRankingInProgress,
         activeMode: rankStore.mode,
+        lastRankMode: rankStore.lastRankMode,
+        maxSwissRounds: rankStore.maxSwissRounds,
       },
       characters: characterStore.characters.map((char) => pickKeys(char, CHARACTER_KEYS)),
       tierConfig: JSON.parse(JSON.stringify(characterStore.tierConfig)),
@@ -61,11 +63,12 @@ export const useProfileStore = defineStore('profiles', () => {
     }
   }
 
-  function applyPayloadToStores(payload?: AppSavePayload | null) {
+  function applyPayloadToStores(payload?: Partial<AppSavePayload> | null) {
     isHydrating.value = true
     try {
       // 1. Cleanly reset the transient session state from the previous profile
       rankStore.resetSessionState()
+      characterStore.closeFixMerge()
       characterStore.searchQuery = ''
       characterStore.isFlagMode = false
 
@@ -87,15 +90,30 @@ export const useProfileStore = defineStore('profiles', () => {
         characterStore.characters = []
       }
 
-      // 3. Restore Ranking Mode if applicable
+      // 3. Restore Ranking Mode or Paused Session if applicable
+      if (typeof payload.appState?.maxSwissRounds === 'number') {
+        rankStore.maxSwissRounds = payload.appState.maxSwissRounds
+      }
+
+      const hasEnoughChars = characterStore.unskippedCharacters.length >= 2
       const savedMode = payload.appState?.activeMode ?? AppMode.Edit
-      if (savedMode === AppMode.RankFinite && characterStore.unskippedCharacters.length >= 2) {
+      const savedLastMode =
+        payload.appState?.lastRankMode ??
+        (payload.appState?.rankingInProgress ? AppMode.RankFinite : null)
+
+      if (savedMode === AppMode.RankFinite && hasEnoughChars) {
         rankStore.mode = AppMode.RankFinite
         rankStore.resumeRankMode()
-      } else if (savedMode === AppMode.Endless && characterStore.unskippedCharacters.length >= 2) {
+      } else if (savedMode === AppMode.Endless && hasEnoughChars) {
         rankStore.startEndlessRank()
       } else {
         rankStore.mode = AppMode.Edit
+        if (
+          hasEnoughChars &&
+          (savedLastMode === AppMode.RankFinite || savedLastMode === AppMode.Endless)
+        ) {
+          rankStore.lastRankMode = savedLastMode
+        }
       }
     } finally {
       isHydrating.value = false
@@ -428,6 +446,11 @@ export const useProfileStore = defineStore('profiles', () => {
   }
 
   // --- Workspace Export / Import ---
+  async function importFullProfile(payload: Partial<AppSavePayload>): Promise<void> {
+    applyPayloadToStores(payload)
+    await persistActiveProfile()
+  }
+
   async function exportWorkspace(): Promise<WorkspaceBackupPayload> {
     await persistActiveProfile()
     return buildWorkspaceBackup(syncStore.deviceId, activeProfileId.value)
@@ -435,25 +458,30 @@ export const useProfileStore = defineStore('profiles', () => {
 
   async function importWorkspace(backup: WorkspaceBackupPayload): Promise<void> {
     isHydrating.value = true
-    await restoreWorkspaceBackup(backup)
-    allProfiles.value = await getAllProfileMetas()
+    try {
+      await restoreWorkspaceBackup(backup)
+      allProfiles.value = await getAllProfileMetas()
 
-    const preferred =
-      profiles.value.find((p) => p.id === backup.activeProfileId) ?? profiles.value[0]
+      const preferred =
+        profiles.value.find((p) => p.id === backup.activeProfileId) ?? profiles.value[0]
 
-    if (preferred) {
-      activeProfileId.value = preferred.id
-      localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, preferred.id)
-      const save = await getProfileSave(preferred.id)
-      applyPayloadToStores(save)
-    } else {
+      if (preferred) {
+        activeProfileId.value = preferred.id
+        localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, preferred.id)
+        const save = await getProfileSave(preferred.id)
+        applyPayloadToStores(save)
+      } else {
+        isHydrating.value = false
+        await createProfile('Main Roster')
+      }
+
+      if (syncStore.githubToken && syncStore.gistId) {
+        syncStore.invalidateSyncCache()
+        await pushEntireWorkspaceToCloud()
+      }
+    } catch (err) {
       isHydrating.value = false
-      await createProfile('Main Roster')
-    }
-
-    if (syncStore.githubToken && syncStore.gistId) {
-      syncStore.invalidateSyncCache()
-      await pushEntireWorkspaceToCloud()
+      throw err
     }
   }
 
@@ -652,6 +680,7 @@ export const useProfileStore = defineStore('profiles', () => {
     renameProfile,
     deleteProfile,
     transferFlaggedCharacters,
+    importFullProfile,
     exportWorkspace,
     importWorkspace,
     reconcileCloudWorkspace,

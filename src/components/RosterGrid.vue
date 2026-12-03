@@ -3,10 +3,12 @@ import { watch, ref, computed, nextTick, onUnmounted } from 'vue'
 import { useDragAndDrop } from '@formkit/drag-and-drop/vue'
 import { handleEnd } from '@formkit/drag-and-drop'
 import { useCharacterStore } from '@/stores/character'
+import { useProfileStore } from '@/stores/profile'
 import CharacterCard from './CharacterCard.vue'
 import type { Character } from '@/types/character'
 
 const characterStore = useCharacterStore()
+const profileStore = useProfileStore()
 
 const [parentRef, characters] = useDragAndDrop(characterStore.characters, {
   group: 'roster',
@@ -81,14 +83,8 @@ const expandedIndex = computed(() => {
 
 const isBackdropOpen = computed(() => expandedIndex.value !== -1)
 
-const openCardById = async (id: string) => {
-  const wasOpen = isBackdropOpen.value
+const openCardById = (id: string) => {
   expandedCharId.value = id
-  if (!wasOpen) {
-    // Let #expanded-card-slot mount first before the child <Teleport> targets it
-    await nextTick()
-    isSlotMounted.value = true
-  }
 }
 
 const closeExpanded = () => {
@@ -129,11 +125,16 @@ const handleKeydown = (e: KeyboardEvent) => {
   }
 }
 
-watch(isBackdropOpen, (open) => {
+watch(isBackdropOpen, async (open) => {
   if (open) {
     window.addEventListener('keydown', handleKeydown)
+    await nextTick()
+    if (isBackdropOpen.value) {
+      isSlotMounted.value = true
+    }
   } else {
     isSlotMounted.value = false
+    expandedCharId.value = null
     window.removeEventListener('keydown', handleKeydown)
   }
 })
@@ -144,7 +145,7 @@ onUnmounted(() => {
 
 // Sync External Pinia changes (Parses/Imports/Profile Switches) INTO FormKit
 watch(
-  () => characterStore.characters,
+  () => [...characterStore.characters],
   (storeChars) => {
     const isOutOfSync =
       storeChars.length !== characters.value.length ||
@@ -160,7 +161,10 @@ watch(
 
 <template>
   <div class="roster-container">
-    <div v-if="characterStore.characters.length === 0" class="empty-state">
+    <div v-if="!profileStore.isReady" class="empty-state">
+      <p>Loading workspace...</p>
+    </div>
+    <div v-else-if="characterStore.characters.length === 0" class="empty-state">
       <p>No characters found. Paste an export above to get started!</p>
     </div>
 

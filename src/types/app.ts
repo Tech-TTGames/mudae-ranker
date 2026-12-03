@@ -16,6 +16,8 @@ export interface AppSavePayload {
   appState: {
     rankingInProgress: boolean
     activeMode: AppMode
+    lastRankMode?: AppMode | null
+    maxSwissRounds?: number
   }
   characters: Character[]
   tierConfig: TierConfig[]

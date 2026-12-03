@@ -65,6 +65,16 @@ export const useCharacterStore = defineStore('characters', () => {
     pendingMerges.value = []
   }
 
+  function cleanupDeletedCharacterRefs(deletedIds: Set<string>) {
+    if (deletedIds.size === 0) return
+    if (fixMergeTargetId.value && deletedIds.has(fixMergeTargetId.value)) {
+      fixMergeTargetId.value = null
+    }
+    pendingMerges.value = pendingMerges.value.filter(
+      (m) => !deletedIds.has(m.existingId) && !deletedIds.has(m.incomingId),
+    )
+  }
+
   function minimizeName(name: string): string {
     // Strips spaces and special characters for linkage matching
     return name.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()
@@ -88,12 +98,13 @@ export const useCharacterStore = defineStore('characters', () => {
 
     // 3. HYDRATE OPENSKILL RATING OBJECT
     const osRating = rating({ mu: c.mu as number, sigma: c.sigma as number })
+    const originalName = c.originalName || c.name || 'Unknown'
 
     return {
       id: c.id || crypto.randomUUID(),
       name: c.name || 'Unknown',
-      originalName: c.originalName || c.name || 'Unknown',
-      minimizedName: c.minimizedName || minimizeName(c.name || 'Unknown'),
+      originalName: originalName,
+      minimizedName: c.minimizedName || minimizeName(originalName),
       series: c.series || 'Unknown Series',
       imageUrl: c.imageUrl || '',
       note: c.note || '',
@@ -195,18 +206,22 @@ export const useCharacterStore = defineStore('characters', () => {
     const index = characters.value.findIndex((c) => c.id === characterId)
     if (index !== -1) {
       characters.value.splice(index, 1)
+      cleanupDeletedCharacterRefs(new Set([characterId]))
       reapplyLinks()
     }
   }
 
   function massDeleteFlagged() {
     // Iterating backwards prevents index shifting issues during deletion
+    const deletedIds = new Set<string>()
     for (let i = characters.value.length - 1; i >= 0; i--) {
       const char = characters.value[i]
       if (char?.flag) {
+        deletedIds.add(char.id)
         characters.value.splice(i, 1)
       }
     }
+    cleanupDeletedCharacterRefs(deletedIds)
     reapplyLinks()
   }
 

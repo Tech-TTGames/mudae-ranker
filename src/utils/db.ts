@@ -228,18 +228,57 @@ export async function buildWorkspaceBackup(
 }
 
 export async function restoreWorkspaceBackup(backup: WorkspaceBackupPayload): Promise<void> {
+  if (
+    !backup ||
+    !Array.isArray(backup.profiles) ||
+    typeof backup.saves !== 'object' ||
+    backup.saves === null ||
+    Array.isArray(backup.saves)
+  ) {
+    throw new Error('Invalid workspace backup format.')
+  }
+
+  // Stage & validate all records before touching IndexedDB
+  const stagedEntries: Array<{ meta: ProfileMeta; save?: AppSavePayload }> = []
+  for (const meta of backup.profiles) {
+    if (!meta || typeof meta.id !== 'string' || !meta.id.trim()) {
+      throw new Error('Workspace backup contains a profile with a missing ID.')
+    }
+    if (meta.deletedAt) continue
+
+    const rawSave = backup.saves[meta.id]
+    if (
+      rawSave !== undefined &&
+      (typeof rawSave !== 'object' || rawSave === null || !Array.isArray(rawSave.characters))
+    ) {
+      throw new Error(`Malformed save payload for profile "${meta.name || meta.id}".`)
+    }
+
+    stagedEntries.push({
+      meta: JSON.parse(JSON.stringify(meta)),
+      save: rawSave ? JSON.parse(JSON.stringify(rawSave)) : undefined,
+    })
+  }
+
   const db = await getDB()
   const tx = db.transaction(['profiles', 'saves'], 'readwrite')
-  await tx.objectStore('profiles').clear()
-  await tx.objectStore('saves').clear()
+  try {
+    await tx.objectStore('profiles').clear()
+    await tx.objectStore('saves').clear()
 
-  for (const meta of backup.profiles) {
-    if (meta.deletedAt) continue
-    await tx.objectStore('profiles').put(meta)
-    const save = backup.saves[meta.id]
-    if (save) {
-      await tx.objectStore('saves').put(save, meta.id)
+    for (const { meta, save } of stagedEntries) {
+      await tx.objectStore('profiles').put(meta)
+      if (save) {
+        await tx.objectStore('saves').put(save, meta.id)
+      }
     }
+    await tx.done
+  } catch (err) {
+    try {
+      tx.abort()
+    } catch {
+      // Transaction may already be aborted
+    }
+    throw err
   }
-  await tx.done
 }

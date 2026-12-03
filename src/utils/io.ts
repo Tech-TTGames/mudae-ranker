@@ -21,13 +21,37 @@ export function pickKeys<T, K extends keyof T>(obj: T, keys: readonly K[]): Pick
 }
 
 export function isWorkspaceBackup(data: unknown): data is WorkspaceBackupPayload {
+  if (typeof data !== 'object' || data === null) return false
+  const candidate = data as Partial<WorkspaceBackupPayload>
+
+  if (
+    candidate.type !== 'mudae-ranker-workspace' ||
+    !Array.isArray(candidate.profiles) ||
+    typeof candidate.saves !== 'object' ||
+    candidate.saves === null ||
+    Array.isArray(candidate.saves)
+  ) {
+    return false
+  }
+
+  return candidate.profiles.every(
+    (meta) =>
+      typeof meta === 'object' &&
+      meta !== null &&
+      typeof meta.id === 'string' &&
+      meta.id.trim() !== '' &&
+      typeof meta.name === 'string',
+  )
+}
+
+export function isFullProfileBackup(data: unknown): data is Partial<AppSavePayload> {
   return (
     typeof data === 'object' &&
     data !== null &&
-    'type' in data &&
-    (data as WorkspaceBackupPayload).type === 'mudae-ranker-workspace' &&
-    Array.isArray((data as WorkspaceBackupPayload).profiles) &&
-    typeof (data as WorkspaceBackupPayload).saves === 'object'
+    !Array.isArray(data) &&
+    !isWorkspaceBackup(data) &&
+    Array.isArray((data as Partial<AppSavePayload>).characters) &&
+    ('tierConfig' in data || 'appState' in data)
   )
 }
 
@@ -139,7 +163,7 @@ export function parseImportData(
         id: crypto.randomUUID(),
         name: characterName,
         originalName: originalName,
-        minimizedName: characterName.toLowerCase().replace(/[^a-z0-9]/g, ''),
+        minimizedName: originalName.toLowerCase().replace(/[^a-z0-9]/g, ''),
         series: seriesName,
         imageUrl: characterImage,
         note: noteText,
@@ -209,11 +233,15 @@ export function exportFullAppStateToJson(
   tierConfig: TierConfig[],
   deviceId: string,
   filename = 'mudae-profile-export.json',
+  lastRankMode: AppMode | null = null,
+  maxSwissRounds?: number,
 ) {
   const exportData: AppSavePayload = {
     appState: {
       rankingInProgress,
       activeMode,
+      lastRankMode,
+      maxSwissRounds,
     },
     characters: characters.map((c) => pickKeys(c, CHARACTER_KEYS)),
     tierConfig,

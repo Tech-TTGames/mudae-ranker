@@ -12,6 +12,7 @@ import {
   exportFullAppStateToJson,
   exportWorkspaceToJson,
   isWorkspaceBackup,
+  isFullProfileBackup,
   slugifyFilename,
 } from '@/utils/io'
 import TierConfigModal from './TierConfigModal.vue'
@@ -96,6 +97,19 @@ const ingestRawString = async (rawText: string) => {
           await profileStore.importWorkspace(maybeJson)
           alerts.showSuccess(`Restored ${maybeJson.profiles.length} profile(s)!`)
         }
+        return
+      }
+      if (isFullProfileBackup(maybeJson)) {
+        if (hasCharacters.value) {
+          const confirmed = await alerts.confirmAction(
+            `Replace "${activeProfileName.value}" with this Full Profile backup (${maybeJson.characters?.length ?? 0} character(s), tiers & state)?`,
+            'Restore Full Profile',
+          )
+          if (!confirmed) return
+        }
+
+        await profileStore.importFullProfile(maybeJson)
+        alerts.showSuccess(`Restored profile into "${activeProfileName.value}"!`)
         return
       }
     } catch {
@@ -313,15 +327,22 @@ const handleExportFullProfileJSON = () => {
     characterStore.tierConfig,
     syncStore.deviceId,
     `mudae-${slug}-full.json`,
+    rankStore.lastRankMode,
+    rankStore.maxSwissRounds
   )
   alerts.showSuccess('Full Profile JSON downloaded!')
 }
 
 const handleExportWorkspaceJSON = async () => {
-  const backup = await profileStore.exportWorkspace()
-  const dateTag = new Date().toISOString().slice(0, 10)
-  exportWorkspaceToJson(backup, `mudae-workspace-${dateTag}.json`)
-  alerts.showSuccess(`Exported full workspace (${backup.profiles.length} profiles)!`)
+  try {
+    const backup = await profileStore.exportWorkspace()
+    const dateTag = new Date().toISOString().slice(0, 10)
+    exportWorkspaceToJson(backup, `mudae-workspace-${dateTag}.json`)
+    alerts.showSuccess(`Exported full workspace (${backup.profiles.length} profiles)!`)
+  } catch (error: unknown) {
+    console.error(error)
+    alerts.showError(error instanceof Error ? error.message : 'Failed to export workspace backup.')
+  }
 }
 
 const handleExportSort = async () => {
@@ -394,7 +415,7 @@ const toggleCloudSync = async () => {
 </script>
 
 <template>
-  <div class="controls-container">
+  <div class="controls-container" :inert="!profileStore.isReady">
     <!-- IO / Parsing Group -->
     <div class="dropdown">
       <button class="btn parse-btn">📥 Import ▾</button>
@@ -484,9 +505,7 @@ const toggleCloudSync = async () => {
         <button :disabled="!hasCharacters" @click="handleExportCharactersJSON">
           📄 Characters JSON (Roster Only)
         </button>
-        <button :disabled="!hasCharacters" @click="handleExportFullProfileJSON">
-          📦 Full Profile JSON (+ Tiers & State)
-        </button>
+        <button @click="handleExportFullProfileJSON">📦 Full Profile JSON (+ Tiers & State)</button>
         <button @click="handleExportWorkspaceJSON">🗄️ Full Workspace Backup (All Profiles)</button>
       </div>
     </div>
@@ -582,6 +601,11 @@ const toggleCloudSync = async () => {
   border-radius: 8px;
   gap: 12px;
   margin-bottom: 20px;
+}
+
+.controls-container[inert] {
+  opacity: 0.6;
+  pointer-events: none;
 }
 
 .control-group {

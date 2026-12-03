@@ -1,5 +1,7 @@
 const MUDAE_UPLOAD_ID_RE = /\/uploads\/(\d+)\//i
 const BRACKET_TAG_RE = /\s*(?:\{[^}]*}|\([^)]*\))\s*/g
+const MUDAE_HOSTS = new Set(['mudae.net', 'www.mudae.net'])
+const MUDAE_CHAR_PATH_RE = /^\/character\/\d+\/([^/]+)\/?$/i
 
 /**
  * Extracts the numeric character upload ID from a standard Mudae image URL,
@@ -27,7 +29,7 @@ function uncurlBrackets(name: string): string {
 
 /**
  * Extracts, decodes, and un-curls (`{...}` -> `(...)`) a character name
- * strictly from a pasted character page URL. Returns '' for non-URL inputs.
+ * strictly from a pasted Mudae character page URL. Returns '' otherwise.
  */
 export function parseMudaeCharacterInput(rawInput: string): string {
   const trimmed = rawInput.trim()
@@ -39,11 +41,22 @@ export function parseMudaeCharacterInput(rawInput: string): string {
 
   try {
     const url = new URL(trimmed)
-    const segments = url.pathname.split('/').filter(Boolean)
-    const lastSegment = segments[segments.length - 1]
-    if (!lastSegment) return ''
+    if (!MUDAE_HOSTS.has(url.hostname.toLowerCase())) {
+      return ''
+    }
 
-    return uncurlBrackets(decodeURIComponent(lastSegment))
+    const match = url.pathname.match(MUDAE_CHAR_PATH_RE)
+    const rawSlug = match?.[1]
+    if (!rawSlug) return ''
+
+    let decoded = rawSlug
+    try {
+      decoded = decodeURIComponent(rawSlug)
+    } catch {
+      return ''
+    }
+
+    return uncurlBrackets(decoded)
   } catch {
     return ''
   }

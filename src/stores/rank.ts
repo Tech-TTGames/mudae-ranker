@@ -502,6 +502,7 @@ export const useRankStore = defineStore('rank', () => {
 
   return {
     mode,
+    lastRankMode,
     currentMatch,
     hasActiveMatch,
     canUndo,
