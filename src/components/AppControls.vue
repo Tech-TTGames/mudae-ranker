@@ -16,6 +16,7 @@ import {
 } from '@/utils/io'
 import TierConfigModal from './TierConfigModal.vue'
 import ProfileManagerModal from './ProfileManagerModal.vue'
+import FixMergeModal from './FixMergeModal.vue'
 
 const characterStore = useCharacterStore()
 const rankStore = useRankStore()
@@ -554,6 +555,14 @@ const toggleCloudSync = async () => {
 
   <div v-if="showProfileModal" class="modal-overlay" @click.self="showProfileModal = false">
     <ProfileManagerModal @close="showProfileModal = false" />
+  </div>
+
+  <div
+    v-if="characterStore.isFixMergeOpen"
+    class="modal-overlay"
+    @click.self="characterStore.closeFixMerge()"
+  >
+    <FixMergeModal @close="characterStore.closeFixMerge()" />
   </div>
 </template>
 

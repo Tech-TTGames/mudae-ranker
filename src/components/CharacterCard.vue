@@ -53,6 +53,11 @@ const closeCard = () => {
   emit('close')
 }
 
+const nameFix = () => {
+  characterStore.openFixMerge(props.character.id)
+  closeCard()
+}
+
 const updateStringField = (
   event: Event,
   field: 'name' | 'series' | 'note' | 'imageUrl' | 'linkedTo',
@@ -77,11 +82,6 @@ const toggleFlag = () => {
   if (storeChar) {
     storeChar.flag = !storeChar.flag
   }
-}
-
-const handleMergeRight = () => {
-  characterStore.absorbAdjacent(props.character.id, 1)
-  closeCard()
 }
 
 const handleInsert = () => {
@@ -228,15 +228,7 @@ const handleDelete = async () => {
                 @change="(e) => updateStringField(e, 'imageUrl')"
               />
             </div>
-            <button
-              class="btn-action btn-merge"
-              @click="handleMergeRight"
-              :disabled="
-                characterStore.characters[characterStore.characters.length - 1]?.id === character.id
-              "
-            >
-              ➡️ Merge Right
-            </button>
+            <button class="btn-action btn-fix" @click="nameFix()">🔧 Fix Name / Merge</button>
           </div>
 
           <div class="danger-zone">
@@ -503,13 +495,13 @@ const handleDelete = async () => {
   background-color: #4752c4;
 }
 
-.btn-merge {
+.btn-fix {
   background-color: #6a1b9a;
   color: white;
   width: 100%;
 }
 
-.btn-merge:hover {
+.btn-fix:hover {
   background-color: #8e24aa;
 }
 

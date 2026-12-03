@@ -4,6 +4,16 @@ import { rating } from 'openskill'
 import { parseImportData, isWorkspaceBackup } from '@/utils/io'
 import type { Character } from '@/types/character'
 import type { TierConfig } from '@/types/app'
+import { extractMudaeCharId, stripBrackets } from '@/utils/mudae'
+
+export type MergeReason = 'unsure' | 'likely-rename' | 'possible-bracket'
+
+export interface SuggestedMerge {
+  id: string
+  existingId: string
+  incomingId: string
+  reason: MergeReason
+}
 
 export const useCharacterStore = defineStore('characters', () => {
   // --- State ---
@@ -39,6 +49,21 @@ export const useCharacterStore = defineStore('characters', () => {
         (c.note && c.note.toLowerCase().includes(query)),
     )
   })
+
+  const pendingMerges = ref<SuggestedMerge[]>([])
+  const fixMergeTargetId = ref<string | null>(null)
+  const isFixMergeOpen = computed(
+    () => fixMergeTargetId.value !== null || pendingMerges.value.length > 0,
+  )
+
+  function openFixMerge(characterId: string) {
+    fixMergeTargetId.value = characterId
+  }
+
+  function closeFixMerge() {
+    fixMergeTargetId.value = null
+    pendingMerges.value = []
+  }
 
   function minimizeName(name: string): string {
     // Strips spaces and special characters for linkage matching
@@ -85,16 +110,36 @@ export const useCharacterStore = defineStore('characters', () => {
     }
   }
 
-  function mergeCharacter(characterData: Partial<Character>): Character {
+  function mergeCharacter(characterData: Partial<Character>): {
+    char: Character
+    matchedExistingId: string | null
+    stopMergeWithId: string | null
+  } {
+    const incomingCharId = extractMudaeCharId(characterData.imageUrl)
+
     for (let i = 0; i < characters.value.length; i++) {
       const matchChar = characters.value[i]
       if (!matchChar) continue
-      if (
-        matchChar.originalName === characterData.originalName &&
-        (matchChar.series === characterData.series ||
-          matchChar.series === 'Unknown Series' ||
-          characterData.series === 'Unknown Series')
-      ) {
+
+      const nameMatches = matchChar.originalName === characterData.originalName
+      const seriesMatches =
+        matchChar.series === characterData.series ||
+        matchChar.series === 'Unknown Series' ||
+        characterData.series === 'Unknown Series'
+
+      if (nameMatches && seriesMatches) {
+        const existingCharId = extractMudaeCharId(matchChar.imageUrl)
+
+        // Stop-Merge: Exact name+series match, but both have Mudae upload IDs and they differ
+        if (existingCharId && incomingCharId && existingCharId !== incomingCharId) {
+          characterData.placementMatchesLeft = characterData.skip ? 0 : 5
+          characterData.flag = !characterData.skip
+          const newChar = hydrateCharacter(characterData)
+          characters.value.push(newChar)
+          return { char: newChar, matchedExistingId: null, stopMergeWithId: matchChar.id }
+        }
+
+        // Standard Auto-Merge
         if (
           matchChar.series === 'Unknown Series' &&
           characterData.series &&
@@ -108,7 +153,7 @@ export const useCharacterStore = defineStore('characters', () => {
         if (characterData.imageUrl && characterData.imageUrl.trim() !== '') {
           matchChar.imageUrl = characterData.imageUrl
         }
-        return matchChar
+        return { char: matchChar, matchedExistingId: matchChar.id, stopMergeWithId: null }
       }
     }
 
@@ -117,7 +162,20 @@ export const useCharacterStore = defineStore('characters', () => {
     characterData.flag = !characterData.skip
     const newChar = hydrateCharacter(characterData)
     characters.value.push(newChar)
-    return newChar
+    return { char: newChar, matchedExistingId: null, stopMergeWithId: null }
+  }
+
+  function repointFollowers(oldNames: string[], newMinimizedName: string) {
+    const normalizedTargets = new Set(oldNames.map((n) => n.trim().toLowerCase()).filter(Boolean))
+    if (normalizedTargets.size === 0) return
+
+    characters.value.forEach((c) => {
+      if (c.skip && c.linkedTo && c.linkedTo.trim() !== '') {
+        if (normalizedTargets.has(c.linkedTo.trim().toLowerCase())) {
+          c.linkedTo = newMinimizedName
+        }
+      }
+    })
   }
 
   // --- Actions: Sorting & Deletion ---
@@ -349,73 +407,106 @@ export const useCharacterStore = defineStore('characters', () => {
     reapplyLinks()
   }
 
-  function absorbAdjacent(activeId: string, direction: number) {
-    // 1. Determine which list the user is actually looking at
-    const activeList = searchQuery.value.trim() ? filteredCharacters.value : characters.value
+  /**
+   * Shared commit path for Manual URL / $mmip name fixes.
+   * Preserves custom display names if the user previously renamed `name`.
+   */
+  function updateOriginalName(characterId: string, newOriginalName: string): boolean {
+    const trimmed = newOriginalName.trim()
+    if (!trimmed) return false
 
-    // 2. Find the active character in the current visual list
-    const activeListIndex = activeList.findIndex((c) => c.id === activeId)
-    if (activeListIndex === -1) return
+    const target = characters.value.find((c) => c.id === characterId)
+    if (!target) return false
 
-    // 3. Find the target neighbor in the same visual list
-    const targetListIndex = activeListIndex + direction
-    if (targetListIndex < 0 || targetListIndex >= activeList.length) return
+    const oldOriginal = target.originalName
+    const oldMinimized = target.minimizedName
+    const oldDefaultDisplay = stripBrackets(oldOriginal) || oldOriginal
 
-    const survivor = activeList[activeListIndex]
-    const target = activeList[targetListIndex]
-
-    if (!survivor || !target) return
-
-    // Steal OpenSkill stats
-    survivor.mu = target.mu
-    survivor.sigma = target.sigma
-    survivor.osRating = target.osRating
-    survivor.placementMatchesLeft = target.placementMatchesLeft
-    survivor.skip = target.skip
-    survivor.totalMatches = target.totalMatches
-    survivor.endlessMatches = target.endlessMatches
-    survivor.swissMatches = target.swissMatches
-
-    if (!survivor.linkedTo || survivor.linkedTo.trim() === '') {
-      survivor.linkedTo = target.linkedTo
+    target.originalName = trimmed
+    if (target.name === oldOriginal || target.name === oldDefaultDisplay) {
+      target.name = stripBrackets(trimmed) || trimmed
     }
-    if (target.flag) {
-      survivor.flag = true
+    target.minimizedName = minimizeName(trimmed)
+
+    repointFollowers([oldOriginal, oldMinimized], target.minimizedName)
+    reapplyLinks()
+    return true
+  }
+
+  /**
+   * Unified non-adjacent absorb: keeps rank/OpenSkill stats of `keepStatsId`
+   * while adopting the fresh identity (originalName, series, imageUrl) of `takeIdentityId`,
+   * then deletes `takeIdentityId`.
+   */
+  function absorbCharacter(keepStatsId: string, takeIdentityId: string): boolean {
+    if (keepStatsId === takeIdentityId) return false
+
+    const keeper = characters.value.find((c) => c.id === keepStatsId)
+    const incoming = characters.value.find((c) => c.id === takeIdentityId)
+    if (!keeper || !incoming) return false
+
+    const oldOriginal = keeper.originalName
+    const oldMinimized = keeper.minimizedName
+    const oldDefaultDisplay = stripBrackets(oldOriginal) || oldOriginal
+    const incomingOriginal = incoming.originalName
+    const incomingMinimized = incoming.minimizedName
+
+    // Adopt fresh identity while preserving custom display name if user customized it
+    keeper.originalName = incomingOriginal
+    if (keeper.name === oldOriginal || keeper.name === oldDefaultDisplay) {
+      keeper.name = stripBrackets(incomingOriginal) || incomingOriginal
+    }
+    keeper.minimizedName = minimizeName(incomingOriginal)
+
+    if (incoming.series && incoming.series !== 'Unknown Series') {
+      keeper.series = incoming.series
+    }
+    if (incoming.imageUrl && incoming.imageUrl.trim() !== '') {
+      keeper.imageUrl = incoming.imageUrl
+    }
+    if ((!keeper.note || keeper.note.trim() === '') && incoming.note) {
+      keeper.note = incoming.note
+    }
+    if (incoming.flag) {
+      keeper.flag = true
     }
 
-    // Scavenge metadata
-    if (
-      (!survivor.series || survivor.series === 'Unknown Series') &&
-      target.series &&
-      target.series !== 'Unknown Series'
-    ) {
-      survivor.series = target.series
-    }
-    if ((!survivor.imageUrl || survivor.imageUrl.trim() === '') && target.imageUrl) {
-      survivor.imageUrl = target.imageUrl
-    }
-    if ((!survivor.note || survivor.note.trim() === '') && target.note) {
-      survivor.note = target.note
+    repointFollowers(
+      [oldOriginal, oldMinimized, incomingOriginal, incomingMinimized],
+      keeper.minimizedName,
+    )
+
+    const incomingIndex = characters.value.findIndex((c) => c.id === takeIdentityId)
+    if (incomingIndex !== -1) {
+      characters.value.splice(incomingIndex, 1)
     }
 
-    // Repoint links
-    const targetOriginalLower = target.originalName.toLowerCase()
-    const targetMinLower = target.minimizedName.toLowerCase()
+    // Remove any pending merge suggestions referencing the deleted duplicate
+    pendingMerges.value = pendingMerges.value.filter(
+      (m) => m.existingId !== takeIdentityId && m.incomingId !== takeIdentityId,
+    )
 
-    characters.value.forEach((c) => {
-      if (c.skip && c.linkedTo && c.linkedTo.trim() !== '') {
-        const linkLower = c.linkedTo.trim().toLowerCase()
-        if (linkLower === targetOriginalLower || linkLower === targetMinLower) {
-          c.linkedTo = survivor.minimizedName
-        }
-      }
-    })
+    reapplyLinks()
+    return true
+  }
 
-    // 4. Find the target's REAL index in the master array to safely splice it
-    const realTargetIndex = characters.value.findIndex((c) => c.id === target.id)
-    if (realTargetIndex !== -1) {
-      characters.value.splice(realTargetIndex, 1)
-      reapplyLinks()
+  function dismissSuggestedMerge(mergeId: string) {
+    pendingMerges.value = pendingMerges.value.filter((m) => m.id !== mergeId)
+  }
+
+  function queueSuggestedMerge(existingId: string, incomingId: string, reason: MergeReason) {
+    const alreadyQueued = pendingMerges.value.some(
+      (m) =>
+        (m.existingId === existingId && m.incomingId === incomingId) ||
+        (m.existingId === incomingId && m.incomingId === existingId),
+    )
+    if (!alreadyQueued) {
+      pendingMerges.value.push({
+        id: crypto.randomUUID(),
+        existingId,
+        incomingId,
+        reason,
+      })
     }
   }
 
@@ -454,8 +545,8 @@ export const useCharacterStore = defineStore('characters', () => {
     // 3. Recursive insertion function
     function insertWithLinks(char: Character, parentMu: number | null = null) {
       // Prevent infinite loops if users accidentally created a circular dependency
-      if (processedSet.has(char.originalName)) return
-      processedSet.add(char.originalName)
+      if (processedSet.has(char.id)) return
+      processedSet.add(char.id)
 
       if (parentMu !== null) {
         char.mu = parentMu - cascadeOffset
@@ -561,7 +652,75 @@ export const useCharacterStore = defineStore('characters', () => {
 
     // 3. Merge or override an existing roster
     if (mergeMode) {
-      charsToImport.forEach((c: Partial<Character>) => mergeCharacter(c))
+      const preExistingIds = new Set(characters.value.map((c) => c.id))
+      const matchedExistingIds = new Set<string>()
+      const newlyAdded: Character[] = []
+      const stopMergedIncomingIds = new Set<string>()
+
+      charsToImport.forEach((c: Partial<Character>) => {
+        const result = mergeCharacter(c)
+        if (result.matchedExistingId) {
+          matchedExistingIds.add(result.matchedExistingId)
+        } else {
+          newlyAdded.push(result.char)
+          if (result.stopMergeWithId) {
+            stopMergedIncomingIds.add(result.char.id)
+            queueSuggestedMerge(result.stopMergeWithId, result.char.id, 'unsure')
+          }
+        }
+      })
+
+      // Scan newly added cards against unmatched pre-existing cards for suggestions
+      const unmatchedExisting = characters.value.filter(
+        (c) => preExistingIds.has(c.id) && !matchedExistingIds.has(c.id),
+      )
+
+      for (const incoming of newlyAdded) {
+        if (stopMergedIncomingIds.has(incoming.id)) continue
+
+        const incomingCharId = extractMudaeCharId(incoming.imageUrl)
+        const incomingFullLower = incoming.originalName.trim().toLowerCase()
+        const incomingClearName = stripBrackets(incoming.originalName).toLowerCase()
+
+        // 1. CharID match -> Likely Rename
+        if (incomingCharId) {
+          const idMatch = unmatchedExisting.find(
+            (ex) => extractMudaeCharId(ex.imageUrl) === incomingCharId,
+          )
+          if (idMatch) {
+            queueSuggestedMerge(idMatch.id, incoming.id, 'likely-rename')
+            continue
+          }
+        }
+
+        // 2. FullName match -> Possible Bracket Change / Duplicate
+        if (incomingFullLower) {
+          const fullNameMatch = unmatchedExisting.find((ex) => {
+            if (ex.originalName.trim().toLowerCase() !== incomingFullLower) return false
+            const exCharId = extractMudaeCharId(ex.imageUrl)
+            return !(exCharId && incomingCharId && exCharId !== incomingCharId)
+          })
+          if (fullNameMatch) {
+            queueSuggestedMerge(fullNameMatch.id, incoming.id, 'possible-bracket')
+            continue
+          }
+        }
+
+        // 3. Cleaned name + series match -> Possible Bracket Change
+        if (incoming.series && incoming.series !== 'Unknown Series' && incomingClearName) {
+          const cleanedSeriesMatch = unmatchedExisting.find((ex) => {
+            if (ex.series !== incoming.series) return false
+            if (stripBrackets(ex.originalName).toLowerCase() !== incomingClearName) return false
+
+            const exCharId = extractMudaeCharId(ex.imageUrl)
+            return !(exCharId && incomingCharId && exCharId !== incomingCharId)
+          })
+
+          if (cleanedSeriesMatch) {
+            queueSuggestedMerge(cleanedSeriesMatch.id, incoming.id, 'possible-bracket')
+          }
+        }
+      }
     } else {
       updateAll(charsToImport as Character[])
     }
@@ -605,9 +764,14 @@ export const useCharacterStore = defineStore('characters', () => {
     isFlagMode,
     unskippedCharacters,
     flaggedCharacters,
+    bulkActionTargetList,
     searchQuery,
     filteredCharacters,
-    bulkActionTargetList,
+    pendingMerges,
+    fixMergeTargetId,
+    isFixMergeOpen,
+    openFixMerge,
+    closeFixMerge,
     sortArray,
     deleteCharacter,
     massDeleteFlagged,
@@ -618,7 +782,9 @@ export const useCharacterStore = defineStore('characters', () => {
     massLinkAfter,
     massResetMatchCounts,
     updateAll,
-    absorbAdjacent,
+    updateOriginalName,
+    absorbCharacter,
+    dismissSuggestedMerge,
     reapplyLinks,
     applyDragAndDropSort,
     parseInputField,

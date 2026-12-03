@@ -2,6 +2,7 @@ import { rating } from 'openskill'
 import { CHARACTER_KEYS, type Character } from '@/types/character'
 import type { AppSavePayload, TierConfig, WorkspaceBackupPayload } from '@/types/app'
 import { AppMode } from '@/types/app'
+import { stripBrackets } from './mudae'
 
 /**
  * Strips out unapproved properties (like legacy keys or derived objects)
@@ -107,7 +108,7 @@ export function parseImportData(
       }
 
       const originalName = nameAndNotePart
-      const characterName = originalName.replace(/(?: \([A-Z]+\))?/gi, '').trim()
+      const characterName = stripBrackets(originalName) || originalName
 
       // Calculate OpenSkill seed values to preserve list sequence
       // Use a zero-sum-centered distribution to map the manual list into a safe probability space.
