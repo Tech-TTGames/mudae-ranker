@@ -55,18 +55,22 @@ export function useAppBoot() {
     // 1. Initialize IndexedDB & Hydrate Active Profile
     await profileStore.initializeProfiles()
 
-    // 2. Check GitHub OAuth Redirect or Existing Cloud Sync
-    const urlParams = new URLSearchParams(window.location.search)
-    const code = urlParams.get('code')
+    // 2. Check GitHub OAuth Redirect
+    const callback = await syncStore.consumeOAuthCallback()
+
+    if (callback.status === 'cancelled') {
+      showError('GitHub connection was cancelled.')
+      return
+    }
+
+    if (callback.status === 'error') {
+      showError('GitHub Sync Activation Failed: ' + callback.message)
+      return
+    }
 
     // CASE A: Returning from GitHub Auth Redirect
-    if (code) {
+    if (callback.status === 'authorized') {
       try {
-        const token = await syncStore.exchangeAuthCodeForToken(code)
-        syncStore.githubToken = token
-        localStorage.setItem('gh_sync_token', token)
-
-        // Build initial multi-file map in case no Gist exists yet
         const savesMap: Record<string, AppSavePayload> = {}
         for (const meta of profileStore.profiles) {
           const s = await getProfileSave(meta.id)
@@ -78,38 +82,40 @@ export function useAppBoot() {
           profileStore.activeProfileId,
         )
 
-        const gistInfo = await syncStore.findOrCreateSyncGist(token, initialFiles)
-        syncStore.setCredentials(token, gistInfo.id)
+        const gistInfo = await syncStore.findOrCreateSyncGist(callback.token, initialFiles)
+        syncStore.setCredentials(
+          callback.token,
+          gistInfo.id,
+          callback.refreshToken,
+          callback.expiresIn,
+        )
 
-        if (!gistInfo.isNew) {
-          const cloudWorkspace = await syncStore.pullWorkspaceFromGist()
-          if (cloudWorkspace) {
-            const outcome = await profileStore.reconcileCloudWorkspace(
-              cloudWorkspace,
-              promptCloudConflict,
-            )
-            if (outcome === 'pulled' || outcome === 'merged') {
-              showSuccess('Connected! Synced your profiles with GitHub Cloud.')
-            } else {
-              showSuccess('Connected! Updated GitHub Cloud with your local profiles.')
-            }
-          }
-        } else {
+        if (gistInfo.isNew) {
           showSuccess('Connected! Created a multi-profile sync Gist in your GitHub account.')
+          return
+        }
+
+        const cloudWorkspace = await syncStore.pullWorkspaceFromGist()
+        if (cloudWorkspace) {
+          const outcome = await profileStore.reconcileCloudWorkspace(
+            cloudWorkspace,
+            promptCloudConflict,
+          )
+          showSuccess(
+            outcome === 'pulled' || outcome === 'merged'
+              ? 'Connected! Synced your profiles with GitHub Cloud.'
+              : 'Connected! Updated GitHub Cloud with your local profiles.',
+          )
         }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Network link failed.'
         showError('GitHub Sync Activation Failed: ' + msg)
-      } finally {
-        // Scrub code from URL
-        urlParams.delete('code')
-        const newUrl =
-          window.location.pathname + (urlParams.toString() ? '?' + urlParams.toString() : '')
-        window.history.replaceState({}, document.title, newUrl)
       }
+      return
     }
+
     // CASE B: Regular Bootup
-    else if (syncStore.githubToken && syncStore.gistId) {
+    if (syncStore.githubToken && syncStore.gistId) {
       try {
         const cloudWorkspace = await syncStore.pullWorkspaceFromGist()
         if (cloudWorkspace) {

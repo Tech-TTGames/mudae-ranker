@@ -9,11 +9,24 @@ interface GistFileEntry {
   raw_url?: string
 }
 
+interface TokenBundle {
+  access_token: string
+  refresh_token?: string
+  expires_in?: number
+}
+
 export interface CloudWorkspaceResult {
   manifest: GistManifest | null
   saves: Record<string, AppSavePayload>
   legacyPayload: AppSavePayload | null
+  corruptedProfileIds?: string[]
 }
+
+export type OAuthCallbackResult =
+  | { status: 'none' }
+  | { status: 'cancelled' }
+  | { status: 'authorized'; token: string; refreshToken?: string; expiresIn?: number }
+  | { status: 'error'; message: string }
 
 export const useSyncStore = defineStore('sync', () => {
   // --- Configuration ---
@@ -21,15 +34,25 @@ export const useSyncStore = defineStore('sync', () => {
   const WORKER_URL = '/a/token'
   const MANIFEST_FILENAME = 'mudae_ranker_manifest.json'
   const LEGACY_GIST_FILENAME = 'mudae_ranker_sync.json'
+  const OAUTH_STATE_KEY = 'gh_oauth_state'
+  const REFRESH_BUFFER_MS = 60_000
 
   // --- State ---
   const githubToken = ref(localStorage.getItem('gh_sync_token') || '')
+  const refreshToken = ref(localStorage.getItem('gh_sync_refresh_token') || '')
+  const tokenExpiresAt = ref(Number(localStorage.getItem('gh_sync_expires_at') || '0'))
   const gistId = ref(localStorage.getItem('gh_sync_gist_id') || '')
   const deviceId = ref(getOrCreateDeviceId())
 
   const isSyncing = ref(false)
   const syncError = ref<string | null>(null)
   const lastSyncedHashes = ref<Record<string, string>>({})
+  const remoteFilenames = ref<Set<string>>(new Set())
+  const hasLoadedRemoteFiles = ref(false)
+
+  // Holds newly exchanged refresh metadata until `setCredentials` commits the session
+  let pendingTokenMeta: { token: string; refreshToken?: string; expiresIn?: number } | null = null
+  let inflightRefresh: Promise<string | null> | null = null
 
   // --- Helpers ---
   function getOrCreateDeviceId(): string {
@@ -41,20 +64,241 @@ export const useSyncStore = defineStore('sync', () => {
     return id
   }
 
+  function generateOAuthState(): string {
+    const bytes = new Uint8Array(16)
+    crypto.getRandomValues(bytes)
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  }
+
   function getProfileFilename(profileId: string): string {
     return `profile_${profileId}.json`
   }
 
-  /**
-   * Redirects the user to GitHub for OAuth consent.
-   */
-  function redirectToGitHub() {
-    const redirectUri = window.location.origin + window.location.pathname
-    window.location.href = `https://github.com/login/oauth/authorize?client_id=${APP_CLIENT_ID}&scope=gist&redirect_uri=${encodeURIComponent(redirectUri)}`
+  function applyTokenBundle(bundle: TokenBundle) {
+    githubToken.value = bundle.access_token
+    localStorage.setItem('gh_sync_token', bundle.access_token)
+
+    if (bundle.refresh_token) {
+      refreshToken.value = bundle.refresh_token
+      localStorage.setItem('gh_sync_refresh_token', bundle.refresh_token)
+    }
+
+    if (typeof bundle.expires_in === 'number' && bundle.expires_in > 0) {
+      const expiresAt = Date.now() + bundle.expires_in * 1000
+      tokenExpiresAt.value = expiresAt
+      localStorage.setItem('gh_sync_expires_at', String(expiresAt))
+    } else {
+      tokenExpiresAt.value = 0
+      localStorage.removeItem('gh_sync_expires_at')
+    }
+  }
+
+  function clearGistReference() {
+    gistId.value = ''
+    lastSyncedHashes.value = {}
+    remoteFilenames.value = new Set()
+    hasLoadedRemoteFiles.value = false
+    localStorage.removeItem('gh_sync_gist_id')
+  }
+
+  function assertGitHubOk(
+    response: Response,
+    context: 'lookup' | 'create' | 'pull' | 'push',
+  ): void {
+    if (response.ok) return
+
+    if (response.status === 401) {
+      clearCredentials()
+      throw new Error('GitHub authorization expired or was revoked. Please reconnect GitHub.')
+    }
+
+    if (response.status === 404 && (context === 'pull' || context === 'push')) {
+      clearGistReference()
+      throw new Error('Sync Gist was deleted on GitHub. Sync again to create a fresh backup.')
+    }
+
+    const remaining = response.headers.get('x-ratelimit-remaining')
+    if (response.status === 429 || (response.status === 403 && remaining === '0')) {
+      throw new Error('GitHub API rate limit reached. Please wait a minute and try again.')
+    }
+
+    throw new Error(`GitHub ${context} error (${response.status}).`)
   }
 
   /**
-   * Exchanges the URL auth code for an access token via the backend worker.
+   * Rotates an expired access token via the backend worker using the stored refresh token.
+   * Serialized via `inflightRefresh` so concurrent requests share a single rotation.
+   */
+  async function refreshAccessToken(): Promise<string | null> {
+    if (!refreshToken.value) return null
+    if (inflightRefresh) return inflightRefresh
+
+    inflightRefresh = (async () => {
+      try {
+        const response = await fetch(WORKER_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            grant_type: 'refresh_token',
+            refresh_token: refreshToken.value,
+          }),
+        })
+
+        const raw = await response.text()
+        let data: (Partial<TokenBundle> & { error?: string }) | null = null
+        if (raw) {
+          try {
+            data = JSON.parse(raw)
+          } catch {
+            return null
+          }
+        }
+
+        if (response.ok && data && data.access_token) {
+          applyTokenBundle({
+            access_token: data.access_token,
+            refresh_token: data.refresh_token,
+            expires_in: data.expires_in,
+          })
+          return data.access_token
+        }
+
+        // Only wipe credentials on definitive auth/token rejection, not transient 5xx outages
+        if (response.status === 401 || response.status === 422) {
+          clearCredentials()
+        }
+        return null
+      } catch {
+        return null
+      } finally {
+        inflightRefresh = null
+      }
+    })()
+
+    return inflightRefresh
+  }
+
+  /**
+   * Returns a usable access token, refreshing proactively if near or past expiry.
+   */
+  async function getValidAccessToken(): Promise<string> {
+    if (!githubToken.value) return ''
+
+    const needsRefresh =
+      tokenExpiresAt.value > 0 && Date.now() >= tokenExpiresAt.value - REFRESH_BUFFER_MS
+
+    if (needsRefresh && refreshToken.value) {
+      const refreshed = await refreshAccessToken()
+      if (refreshed) return refreshed
+      // If refresh failed with 401/422, credentials were cleared above
+      if (!githubToken.value) return ''
+    }
+
+    return githubToken.value
+  }
+
+  /**
+   * Sends an authenticated GitHub API request with proactive refresh and one 401 retry.
+   */
+  async function fetchGitHubWithAuth(url: string, init: RequestInit = {}): Promise<Response> {
+    const token = await getValidAccessToken()
+    if (!token) {
+      clearCredentials()
+      throw new Error('GitHub authorization expired or was revoked. Please reconnect GitHub.')
+    }
+
+    const buildHeaders = (bearer: string): Headers => {
+      const headers = new Headers(init.headers)
+      headers.set('Authorization', `Bearer ${bearer}`)
+      headers.set('Accept', 'application/vnd.github.v3+json')
+      return headers
+    }
+
+    let response = await fetch(url, { ...init, headers: buildHeaders(token) })
+
+    if (response.status === 401 && refreshToken.value) {
+      const refreshed = await refreshAccessToken()
+      if (refreshed) {
+        response = await fetch(url, { ...init, headers: buildHeaders(refreshed) })
+      }
+    }
+
+    return response
+  }
+
+  /**
+   * Redirects the user to GitHub for OAuth consent with CSRF state protection.
+   */
+  function redirectToGitHub() {
+    const state = generateOAuthState()
+    sessionStorage.setItem(OAUTH_STATE_KEY, state)
+    const redirectUri = window.location.origin + window.location.pathname
+    const params = new URLSearchParams({
+      client_id: APP_CLIENT_ID,
+      state,
+      redirect_uri: redirectUri,
+    })
+    window.location.href = `https://github.com/login/oauth/authorize?${params.toString()}`
+  }
+
+  /**
+   * Checks the current URL for OAuth callback parameters, cleans the URL bar immediately,
+   * validates CSRF state, and exchanges the code if present.
+   */
+  async function consumeOAuthCallback(): Promise<OAuthCallbackResult> {
+    const url = new URL(window.location.href)
+    const code = url.searchParams.get('code')
+    const error = url.searchParams.get('error')
+    const returnedState = url.searchParams.get('state')
+
+    if (!code && !error) {
+      return { status: 'none' }
+    }
+
+    // Strip OAuth params immediately so reloads/back-navigation never replay the code
+    url.searchParams.delete('code')
+    url.searchParams.delete('state')
+    url.searchParams.delete('error')
+    url.searchParams.delete('error_description')
+    url.searchParams.delete('error_uri')
+    url.searchParams.delete('iss')
+    window.history.replaceState({}, document.title, url.pathname + url.search + url.hash)
+
+    const expectedState = sessionStorage.getItem(OAUTH_STATE_KEY)
+    sessionStorage.removeItem(OAUTH_STATE_KEY)
+
+    if (error === 'access_denied') {
+      return { status: 'cancelled' }
+    }
+
+    if (error) {
+      return { status: 'error', message: 'GitHub authorization failed. Please try again.' }
+    }
+
+    if (!expectedState || returnedState !== expectedState) {
+      return {
+        status: 'error',
+        message: 'Login session check failed (mismatched state). Please sign in again.',
+      }
+    }
+
+    try {
+      const token = await exchangeAuthCodeForToken(code!)
+      return {
+        status: 'authorized',
+        token,
+        refreshToken: pendingTokenMeta?.refreshToken,
+        expiresIn: pendingTokenMeta?.expiresIn,
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Token retrieval failed.'
+      return { status: 'error', message }
+    }
+  }
+
+  /**
+   * Exchanges the URL auth code for an access token (and optional refresh metadata)
+   * via the backend worker.
    */
   async function exchangeAuthCodeForToken(authCode: string): Promise<string> {
     const response = await fetch(WORKER_URL, {
@@ -63,12 +307,27 @@ export const useSyncStore = defineStore('sync', () => {
       body: JSON.stringify({ code: authCode }),
     })
 
-    const data = await response.json()
+    const raw = await response.text()
+    let data: (Partial<TokenBundle> & { error?: string; error_description?: string }) | null = null
+    if (raw) {
+      try {
+        data = JSON.parse(raw)
+      } catch {
+        throw new Error(`Token retrieval failed (${response.status}).`)
+      }
+    }
 
-    if (data && data.access_token) {
+    if (response.ok && data && data.access_token) {
+      pendingTokenMeta = {
+        token: data.access_token,
+        refreshToken: data.refresh_token,
+        expiresIn: typeof data.expires_in === 'number' ? data.expires_in : undefined,
+      }
       return data.access_token
     }
-    throw new Error(data.error_description || 'Token retrieval failed.')
+    throw new Error(
+      data?.error_description || data?.error || `Token retrieval failed (${response.status}).`,
+    )
   }
 
   /**
@@ -86,9 +345,7 @@ export const useSyncStore = defineStore('sync', () => {
 
     // 1. Search for existing Gist
     const getResponse = await fetch('https://api.github.com/gists?per_page=100', { headers })
-    if (!getResponse.ok) {
-      throw new Error(`GitHub Gist Lookup Error: ${getResponse.status}`)
-    }
+    assertGitHubOk(getResponse, 'lookup')
     const gists = await getResponse.json()
 
     const existingGist = Array.isArray(gists)
@@ -96,6 +353,8 @@ export const useSyncStore = defineStore('sync', () => {
       : null
 
     if (existingGist) {
+      remoteFilenames.value = new Set(Object.keys(existingGist.files || {}))
+      hasLoadedRemoteFiles.value = true
       return { id: existingGist.id, isNew: false }
     }
 
@@ -113,30 +372,46 @@ export const useSyncStore = defineStore('sync', () => {
       }),
     })
 
-    if (!createResponse.ok) {
-      throw new Error(`GitHub Gist Creation Error: ${createResponse.status}`)
-    }
+    assertGitHubOk(createResponse, 'create')
 
     const createData = await createResponse.json()
+    remoteFilenames.value = new Set(Object.keys(createData.files || initialFiles))
+    hasLoadedRemoteFiles.value = true
+
     Object.entries(initialFiles).forEach(([fname, fobj]) => {
       lastSyncedHashes.value[fname] = fobj.content
     })
     return { id: createData.id, isNew: true }
   }
 
-  function setCredentials(token: string, id: string) {
-    githubToken.value = token
+  function setCredentials(
+    token: string,
+    id: string,
+    explicitRefreshToken?: string,
+    explicitExpiresIn?: number,
+  ) {
+    const matchedPending = pendingTokenMeta?.token === token ? pendingTokenMeta : null
+    pendingTokenMeta = null
+
+    applyTokenBundle({
+      access_token: token,
+      refresh_token: explicitRefreshToken ?? matchedPending?.refreshToken,
+      expires_in: explicitExpiresIn ?? matchedPending?.expiresIn,
+    })
+
     gistId.value = id
-    localStorage.setItem('gh_sync_token', token)
     localStorage.setItem('gh_sync_gist_id', id)
   }
 
   function clearCredentials() {
     githubToken.value = ''
-    gistId.value = ''
-    lastSyncedHashes.value = {}
+    refreshToken.value = ''
+    tokenExpiresAt.value = 0
+    pendingTokenMeta = null
     localStorage.removeItem('gh_sync_token')
-    localStorage.removeItem('gh_sync_gist_id')
+    localStorage.removeItem('gh_sync_refresh_token')
+    localStorage.removeItem('gh_sync_expires_at')
+    clearGistReference()
   }
 
   // --- Actions: Data I/O ---
@@ -150,6 +425,20 @@ export const useSyncStore = defineStore('sync', () => {
   }
 
   /**
+   * Lightweight check to populate `remoteFilenames` if push deletes are requested
+   * before `pullWorkspaceFromGist` has run in this browser session.
+   */
+  async function ensureRemoteFilenamesLoaded(): Promise<void> {
+    if (hasLoadedRemoteFiles.value || !githubToken.value || !gistId.value) return
+
+    const response = await fetchGitHubWithAuth(`https://api.github.com/gists/${gistId.value}`)
+    assertGitHubOk(response, 'pull')
+    const data = await response.json()
+    remoteFilenames.value = new Set(Object.keys(data.files || {}))
+    hasLoadedRemoteFiles.value = true
+  }
+
+  /**
    * Pulls the entire multi-file Gist workspace (or legacy v1 payload if unmigrated).
    */
   async function pullWorkspaceFromGist(): Promise<CloudWorkspaceResult | null> {
@@ -160,41 +449,44 @@ export const useSyncStore = defineStore('sync', () => {
     const cacheBuster = Date.now()
 
     try {
-      const response = await fetch(
+      const response = await fetchGitHubWithAuth(
         `https://api.github.com/gists/${gistId.value}?t=${cacheBuster}`,
-        {
-          headers: {
-            Authorization: `Bearer ${githubToken.value}`,
-            Accept: 'application/vnd.github.v3+json',
-          },
-        },
       )
 
-      if (!response.ok) throw new Error(`GitHub API Error: ${response.status}`)
+      assertGitHubOk(response, 'pull')
 
       const data = await response.json()
       const files: Record<string, GistFileEntry> = data.files || {}
+      remoteFilenames.value = new Set(Object.keys(files))
+      hasLoadedRemoteFiles.value = true
 
       // Case 1: Multi-file v2 Gist
       const manifestFile = files[MANIFEST_FILENAME]
       if (manifestFile) {
         const manifestRaw = await readGistFileContent(manifestFile)
-        lastSyncedHashes.value[MANIFEST_FILENAME] = manifestRaw
         const manifest = JSON.parse(manifestRaw) as GistManifest
+        lastSyncedHashes.value[MANIFEST_FILENAME] = manifestRaw
+
         const saves: Record<string, AppSavePayload> = {}
+        const corruptedProfileIds: string[] = []
 
         for (const [id, meta] of Object.entries(manifest.profiles || {})) {
           if (meta.deletedAt) continue
           const pFilename = getProfileFilename(id)
           const pFile = files[pFilename]
           if (pFile) {
-            const pRaw = await readGistFileContent(pFile)
-            lastSyncedHashes.value[pFilename] = pRaw
-            saves[id] = JSON.parse(pRaw) as AppSavePayload
+            try {
+              const pRaw = await readGistFileContent(pFile)
+              saves[id] = JSON.parse(pRaw) as AppSavePayload
+              lastSyncedHashes.value[pFilename] = pRaw
+            } catch (parseErr) {
+              console.error(`Skipping corrupted Gist profile ${pFilename}:`, parseErr)
+              corruptedProfileIds.push(id)
+            }
           }
         }
 
-        return { manifest, saves, legacyPayload: null }
+        return { manifest, saves, legacyPayload: null, corruptedProfileIds }
       }
 
       // Case 2: Legacy single-file v1 Gist
@@ -262,69 +554,76 @@ export const useSyncStore = defineStore('sync', () => {
   ): Promise<boolean> {
     if (!githubToken.value || !gistId.value) return false
 
-    const filesPayload: Record<string, { content: string } | null> = {}
-    let hasChanges = false
-
-    for (const [profileId, payload] of Object.entries(dirtySaves)) {
-      const fname = getProfileFilename(profileId)
-      const content = JSON.stringify(payload)
-      if (lastSyncedHashes.value[fname] !== content) {
-        filesPayload[fname] = { content }
-        hasChanges = true
-      }
-    }
-
-    for (const deletedId of deletedProfileIds) {
-      const fname = getProfileFilename(deletedId)
-      filesPayload[fname] = null
-      delete lastSyncedHashes.value[fname]
-      hasChanges = true
-    }
-
-    if (removeLegacyFile) {
-      filesPayload[LEGACY_GIST_FILENAME] = null
-      hasChanges = true
-    }
-
-    const manifest = buildManifestObject(allProfiles, activeProfileId)
-    const manifestContent = JSON.stringify(manifest, null, 2)
-
-    // Compare manifest ignoring volatile top-level updatedAt if no profile files changed
-    if (!hasChanges && lastSyncedHashes.value[MANIFEST_FILENAME]) {
-      try {
-        const prev = JSON.parse(lastSyncedHashes.value[MANIFEST_FILENAME]) as GistManifest
-        if (
-          JSON.stringify(prev.profiles) === JSON.stringify(manifest.profiles) &&
-          prev.activeProfileId === manifest.activeProfileId
-        ) {
-          return true
-        }
-      } catch {
-        // Proceed with update
-      }
-    }
-
-    filesPayload[MANIFEST_FILENAME] = { content: manifestContent }
-
     isSyncing.value = true
     syncError.value = null
 
     try {
-      const response = await fetch(`https://api.github.com/gists/${gistId.value}`, {
+      // If we are about to send file deletions before ever pulling in this session,
+      // fetch remote file keys first so we never send `null` for a non-existent Gist file (HTTP 422).
+      if ((deletedProfileIds.length > 0 || removeLegacyFile) && !hasLoadedRemoteFiles.value) {
+        await ensureRemoteFilenamesLoaded()
+      }
+
+      const filesPayload: Record<string, { content: string } | null> = {}
+      let hasChanges = false
+
+      for (const [profileId, payload] of Object.entries(dirtySaves)) {
+        const fname = getProfileFilename(profileId)
+        const content = JSON.stringify(payload)
+        if (lastSyncedHashes.value[fname] !== content) {
+          filesPayload[fname] = { content }
+          hasChanges = true
+        }
+      }
+
+      for (const deletedId of deletedProfileIds) {
+        const fname = getProfileFilename(deletedId)
+        delete lastSyncedHashes.value[fname]
+        if (remoteFilenames.value.has(fname)) {
+          filesPayload[fname] = null
+          hasChanges = true
+        }
+      }
+
+      if (removeLegacyFile && remoteFilenames.value.has(LEGACY_GIST_FILENAME)) {
+        filesPayload[LEGACY_GIST_FILENAME] = null
+        hasChanges = true
+      }
+
+      const manifest = buildManifestObject(allProfiles, activeProfileId)
+      const manifestContent = JSON.stringify(manifest, null, 2)
+
+      // Compare manifest ignoring volatile top-level updatedAt if no profile files changed
+      if (!hasChanges && lastSyncedHashes.value[MANIFEST_FILENAME]) {
+        try {
+          const prev = JSON.parse(lastSyncedHashes.value[MANIFEST_FILENAME]) as GistManifest
+          if (
+            JSON.stringify(prev.profiles) === JSON.stringify(manifest.profiles) &&
+            prev.activeProfileId === manifest.activeProfileId
+          ) {
+            return true
+          }
+        } catch {
+          // Proceed with update
+        }
+      }
+
+      filesPayload[MANIFEST_FILENAME] = { content: manifestContent }
+
+      const response = await fetchGitHubWithAuth(`https://api.github.com/gists/${gistId.value}`, {
         method: 'PATCH',
-        headers: {
-          Authorization: `Bearer ${githubToken.value}`,
-          Accept: 'application/vnd.github.v3+json',
-          'Content-Type': 'application/json',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ files: filesPayload }),
       })
 
-      if (!response.ok) throw new Error(`GitHub API Error: ${response.status}`)
+      assertGitHubOk(response, 'push')
 
       Object.entries(filesPayload).forEach(([fname, val]) => {
-        if (val && typeof val.content === 'string') {
+        if (val === null) {
+          remoteFilenames.value.delete(fname)
+        } else if (typeof val.content === 'string') {
           lastSyncedHashes.value[fname] = val.content
+          remoteFilenames.value.add(fname)
         }
       })
       return true
@@ -340,16 +639,20 @@ export const useSyncStore = defineStore('sync', () => {
 
   function invalidateSyncCache() {
     lastSyncedHashes.value = {}
+    remoteFilenames.value = new Set()
+    hasLoadedRemoteFiles.value = false
   }
 
   return {
     githubToken,
+    refreshToken,
+    tokenExpiresAt,
     gistId,
     deviceId,
     isSyncing,
     syncError,
     redirectToGitHub,
-    exchangeAuthCodeForToken,
+    consumeOAuthCallback,
     findOrCreateSyncGist,
     setCredentials,
     clearCredentials,
