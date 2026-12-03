@@ -36,6 +36,7 @@ body {
   background-color: #1e1f22;
   color: #dbdee1;
   font-family:
+    'Exo 2 Variable',
     'Exo 2',
     system-ui,
     -apple-system,
@@ -45,12 +46,6 @@ body {
 
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-}
-
-* {
-  box-sizing: border-box;
-  margin: 0;
-  padding: 0;
 }
 
 * {

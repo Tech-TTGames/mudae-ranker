@@ -38,7 +38,6 @@ export function useAppBoot() {
       await profileStore.persistActiveProfile()
     },
     async () => {
-      await profileStore.persistActiveProfile()
       await profileStore.syncActiveProfileToCloud()
     },
     250,
@@ -119,6 +118,8 @@ export function useAppBoot() {
                 : 'Connected! Updated GitHub Cloud with your local profiles.',
             )
           }
+        } else if (syncStore.syncError) {
+          showWarning(`Connected, but initial cloud pull failed: ${syncStore.syncError}`)
         }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Network link failed.'
@@ -143,9 +144,12 @@ export function useAppBoot() {
           } else if (outcome === 'pulled' || outcome === 'merged') {
             showSuccess('☁️ Synced latest profile updates from cloud.')
           }
+        } else if (syncStore.syncError) {
+          showWarning(`Cloud sync check failed: ${syncStore.syncError}`)
         }
       } catch (err) {
         console.error('❌ Failed to download background cloud sync on boot:', err)
+        showWarning('Failed to sync latest updates from GitHub Cloud.')
       }
     }
   }

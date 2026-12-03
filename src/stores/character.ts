@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { rating } from 'openskill'
 import { parseImportData, isWorkspaceBackup } from '@/utils/io'
+import { DEFAULT_TIER_CONFIG } from '@/types/app'
 import type { Character } from '@/types/character'
 import type { TierConfig } from '@/types/app'
 import { extractMudaeCharId, stripBrackets } from '@/utils/mudae'
@@ -18,12 +19,7 @@ export interface SuggestedMerge {
 export const useCharacterStore = defineStore('characters', () => {
   // --- State ---
   const characters = ref<Character[]>([])
-  const tierConfig = ref<TierConfig[]>([
-    { label: '❤️', size: 15 },
-    { label: '⭐', size: 30 },
-    { label: '🔼', size: 50 },
-    { label: '', size: -1 },
-  ])
+  const tierConfig = ref<TierConfig[]>(structuredClone(DEFAULT_TIER_CONFIG))
   const isFlagMode = ref(false)
 
   // --- Getters ---
@@ -639,15 +635,15 @@ export const useCharacterStore = defineStore('characters', () => {
   }
 
   // --- Actions: Parser ---
-  function parseInputField(inputText: string) {
-    if (!inputText || inputText.trim() === '') return
+  function parseInputField(inputText: string): number {
+    if (!inputText || inputText.trim() === '') return 0
 
     const mergeMode = characters.value.length > 0
 
     // 1. Let utility parse with awareness of the existing state
     const parsedResult = parseImportData(inputText, mergeMode)
     if (isWorkspaceBackup(parsedResult)) {
-      return
+      return 0
     }
 
     // 2. Extract character array
@@ -661,7 +657,7 @@ export const useCharacterStore = defineStore('characters', () => {
       }
     }
 
-    if (charsToImport.length === 0) return
+    if (charsToImport.length === 0) return 0
 
     // 3. Merge or override an existing roster
     if (mergeMode) {
@@ -739,6 +735,7 @@ export const useCharacterStore = defineStore('characters', () => {
     }
 
     reapplyLinks()
+    return charsToImport.length
   }
 
   // --- Actions: Auto-Stratify ---
@@ -749,9 +746,20 @@ export const useCharacterStore = defineStore('characters', () => {
 
     // Iterate through the already-sorted array
     for (const char of characters.value) {
-      const activeTier = tierConfig.value[currentTierIndex]
+      let activeTier = tierConfig.value[currentTierIndex]
 
-      // If we run out of defined tiers, stop applying notes
+      while (
+        activeTier &&
+        activeTier.size !== -1 &&
+        (typeof activeTier.size !== 'number' ||
+          !Number.isFinite(activeTier.size) ||
+          activeTier.size <= 0)
+      ) {
+        currentTierIndex++
+        countInCurrentTier = 0
+        activeTier = tierConfig.value[currentTierIndex]
+      }
+
       if (!activeTier) break
 
       // Apply the tier label as the character's note

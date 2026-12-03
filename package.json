@@ -1,15 +1,16 @@
 {
   "name": "mudae-ranker",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "bun run type-check && bun run build-only",
+    "build": "vue-tsc --build && vite build",
     "preview": "vite preview",
     "build-only": "vite build",
     "type-check": "vue-tsc --build",
-    "lint": "bun run lint:oxlint && bun run lint:eslint",
+    "lint": "oxlint . --fix && eslint . --fix --cache",
     "lint:oxlint": "oxlint . --fix",
     "lint:eslint": "eslint . --fix --cache",
     "format": "prettier --write --experimental-cli src/"

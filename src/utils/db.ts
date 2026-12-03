@@ -1,4 +1,5 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
+import { DEFAULT_TIER_CONFIG } from '@/types/app'
 import type { AppSavePayload, ProfileMeta, WorkspaceBackupPayload } from '@/types/app'
 
 interface MudaeRankerDB extends DBSchema {
@@ -30,6 +31,9 @@ export function getDB(): Promise<IDBPDatabase<MudaeRankerDB>> {
           db.createObjectStore('saves')
         }
       },
+    }).catch((err) => {
+      dbPromise = null
+      throw err
     })
   }
   return dbPromise
@@ -71,12 +75,7 @@ export async function ensureInitialDatabase(deviceId: string): Promise<{
     const initialPayload: AppSavePayload = migratedPayload ?? {
       appState: { rankingInProgress: false, activeMode: 0 },
       characters: [],
-      tierConfig: [
-        { label: '❤️', size: 15 },
-        { label: '⭐', size: 30 },
-        { label: '🔼', size: 50 },
-        { label: '', size: -1 },
-      ],
+      tierConfig: structuredClone(DEFAULT_TIER_CONFIG),
       metadata: {
         timestamp: now,
         deviceId,
@@ -125,17 +124,12 @@ export async function ensureInitialDatabase(deviceId: string): Promise<{
     const emptySave: AppSavePayload = {
       appState: { rankingInProgress: false, activeMode: 0 },
       characters: [],
-      tierConfig: [
-        { label: '❤️', size: 15 },
-        { label: '⭐', size: 30 },
-        { label: '🔼', size: 50 },
-        { label: '', size: -1 },
-      ],
+      tierConfig: structuredClone(DEFAULT_TIER_CONFIG),
       metadata: { timestamp: now, deviceId },
     }
     await saveProfileRecord(meta, emptySave)
     localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, fallbackId)
-    return { profiles: [meta], activeProfileId: fallbackId }
+    return { profiles: [...existingProfiles, meta], activeProfileId: fallbackId }
   }
 
   const storedActiveId = localStorage.getItem(ACTIVE_PROFILE_STORAGE_KEY)

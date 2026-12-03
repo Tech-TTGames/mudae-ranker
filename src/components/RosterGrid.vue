@@ -10,6 +10,23 @@ import type { Character } from '@/types/character'
 const characterStore = useCharacterStore()
 const profileStore = useProfileStore()
 
+let draggedCharId: string | null = null
+
+const handleCardPointerDown = (e: PointerEvent) => {
+  draggedCharId = null
+  const parent = parentRef.value
+  if (!parent) return
+  let el = e.target as HTMLElement | null
+  while (el && el.parentElement !== parent) {
+    el = el.parentElement
+  }
+  if (!el) return
+  const idx = Array.from(parent.children).indexOf(el)
+  if (idx !== -1 && characters.value[idx]) {
+    draggedCharId = characters.value[idx]!.id
+  }
+}
+
 const [parentRef, characters] = useDragAndDrop(characterStore.characters, {
   group: 'roster',
   draggingClass: 'is-dragging',
@@ -17,18 +34,37 @@ const [parentRef, characters] = useDragAndDrop(characterStore.characters, {
     // 1. Re-invoke FormKit's core drop logic so it finishes updating the DOM and array
     handleEnd(data)
 
+    const movedId = draggedCharId
+    draggedCharId = null
+
     // Prevent sync if a search is active (failsafe)
     if (characterStore.searchQuery) return
 
-    // 2. Diff the newly sorted FormKit array against the original (untouched) Pinia store
-    const oldIdsStr = characterStore.characters.map((c) => c.id).join(',')
-    const newIdsStr = characters.value.map((c: Character) => c.id).join(',')
+    // 2. Compare ID arrays directly against the original Pinia store
+    const previousIds = characterStore.characters.map((c) => c.id)
+    const newIds = characters.value.map((c: Character) => c.id)
 
-    if (newIdsStr !== oldIdsStr) {
-      const newIds = newIdsStr.split(',')
-      const previousIds = oldIdsStr ? oldIdsStr.split(',') : []
+    const orderChanged =
+      previousIds.length !== newIds.length || previousIds.some((id, idx) => id !== newIds[idx])
 
-      if (newIds.length === previousIds.length) {
+    if (!orderChanged) return
+
+    if (newIds.length === previousIds.length) {
+      let oldIndex = -1
+      let newIndex = -1
+
+      // Prefer exact dragged card identity (resolves adjacent upward vs downward swaps unambiguously)
+      if (movedId) {
+        const prevIdx = previousIds.indexOf(movedId)
+        const nextIdx = newIds.indexOf(movedId)
+        if (prevIdx !== -1 && nextIdx !== -1 && prevIdx !== nextIdx) {
+          oldIndex = prevIdx
+          newIndex = nextIdx
+        }
+      }
+
+      // Fallback range diff if pointerdown wasn't captured
+      if (oldIndex === -1 || newIndex === -1) {
         let firstDiff = -1
         let lastDiff = -1
         for (let i = 0; i < newIds.length; i++) {
@@ -38,8 +74,6 @@ const [parentRef, characters] = useDragAndDrop(characterStore.characters, {
           }
         }
         if (firstDiff !== -1 && lastDiff !== -1) {
-          let oldIndex = -1
-          let newIndex = -1
           if (
             previousIds[firstDiff] === newIds[lastDiff] &&
             previousIds[firstDiff + 1] === newIds[firstDiff]
@@ -53,18 +87,17 @@ const [parentRef, characters] = useDragAndDrop(characterStore.characters, {
             oldIndex = lastDiff
             newIndex = firstDiff
           }
-
-          if (oldIndex !== -1 && newIndex !== -1) {
-            characterStore.characters = [...characters.value]
-            characterStore.applyDragAndDropSort(oldIndex, newIndex)
-          } else {
-            characterStore.updateAll([...characters.value])
-          }
         }
-      } else {
-        characterStore.updateAll([...characters.value])
+      }
+
+      if (oldIndex !== -1 && newIndex !== -1) {
+        characterStore.characters = [...characters.value]
+        characterStore.applyDragAndDropSort(oldIndex, newIndex)
+        return
       }
     }
+
+    characterStore.updateAll([...characters.value])
   },
 })
 
@@ -108,6 +141,13 @@ const handleKeydown = (e: KeyboardEvent) => {
   if (!isBackdropOpen.value) return
 
   if (e.key === 'Escape') {
+    const activeEl = document.activeElement
+    if (
+      activeEl instanceof HTMLElement &&
+      (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')
+    ) {
+      activeEl.blur()
+    }
     closeExpanded()
     return
   }
@@ -189,6 +229,8 @@ watch(
       v-show="characterStore.characters.length > 0 && !characterStore.searchQuery"
       ref="parentRef"
       class="character-card-container"
+      @pointerdown.capture="handleCardPointerDown"
+      @pointercancel.capture="draggedCharId = null"
     >
       <CharacterCard
         v-for="(char, index) in characters"

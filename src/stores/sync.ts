@@ -49,9 +49,9 @@ export const useSyncStore = defineStore('sync', () => {
 
   const isSyncing = ref(false)
   const syncError = ref<string | null>(null)
-  const lastSyncedHashes = ref<Record<string, string>>({})
-  const remoteFilenames = ref<Set<string>>(new Set())
-  const hasLoadedRemoteFiles = ref(false)
+  let lastSyncedHashes: Record<string, string> = {}
+  let remoteFilenames = new Set<string>()
+  let hasLoadedRemoteFiles = false
 
   // Holds newly exchanged refresh metadata until `setCredentials` commits the session
   let pendingTokenMeta: { token: string; refreshToken?: string; expiresIn?: number } | null = null
@@ -110,9 +110,9 @@ export const useSyncStore = defineStore('sync', () => {
 
   function clearGistReference() {
     gistId.value = ''
-    lastSyncedHashes.value = {}
-    remoteFilenames.value = new Set()
-    hasLoadedRemoteFiles.value = false
+    lastSyncedHashes = {}
+    remoteFilenames = new Set()
+    hasLoadedRemoteFiles = false
     localStorage.removeItem('gh_sync_gist_id')
   }
 
@@ -383,8 +383,8 @@ export const useSyncStore = defineStore('sync', () => {
       : null
 
     if (existingGist) {
-      remoteFilenames.value = new Set(Object.keys(existingGist.files || {}))
-      hasLoadedRemoteFiles.value = true
+      remoteFilenames = new Set(Object.keys(existingGist.files || {}))
+      hasLoadedRemoteFiles = true
       return { id: existingGist.id, isNew: false }
     }
 
@@ -405,11 +405,11 @@ export const useSyncStore = defineStore('sync', () => {
     assertGitHubOk(createResponse, 'create')
 
     const createData = await createResponse.json()
-    remoteFilenames.value = new Set(Object.keys(createData.files || initialFiles))
-    hasLoadedRemoteFiles.value = true
+    remoteFilenames = new Set(Object.keys(createData.files || initialFiles))
+    hasLoadedRemoteFiles = true
 
     Object.entries(initialFiles).forEach(([fname, fobj]) => {
-      lastSyncedHashes.value[fname] = fobj.content
+      lastSyncedHashes[fname] = fobj.content
     })
     return { id: createData.id, isNew: true }
   }
@@ -459,13 +459,13 @@ export const useSyncStore = defineStore('sync', () => {
    * before `pullWorkspaceFromGist` has run in this browser session.
    */
   async function ensureRemoteFilenamesLoaded(): Promise<void> {
-    if (hasLoadedRemoteFiles.value || !githubToken.value || !gistId.value) return
+    if (hasLoadedRemoteFiles || !githubToken.value || !gistId.value) return
 
     const response = await fetchGitHubWithAuth(`https://api.github.com/gists/${gistId.value}`)
     assertGitHubOk(response, 'pull')
     const data = await response.json()
-    remoteFilenames.value = new Set(Object.keys(data.files || {}))
-    hasLoadedRemoteFiles.value = true
+    remoteFilenames = new Set(Object.keys(data.files || {}))
+    hasLoadedRemoteFiles = true
   }
 
   /**
@@ -487,15 +487,15 @@ export const useSyncStore = defineStore('sync', () => {
 
       const data = await response.json()
       const files: Record<string, GistFileEntry> = data.files || {}
-      remoteFilenames.value = new Set(Object.keys(files))
-      hasLoadedRemoteFiles.value = true
+      remoteFilenames = new Set(Object.keys(files))
+      hasLoadedRemoteFiles = true
 
       // Case 1: Multi-file v2 Gist
       const manifestFile = files[MANIFEST_FILENAME]
       if (manifestFile) {
         const manifestRaw = await readGistFileContent(manifestFile)
         const manifest = JSON.parse(manifestRaw) as GistManifest
-        lastSyncedHashes.value[MANIFEST_FILENAME] = manifestRaw
+        lastSyncedHashes[MANIFEST_FILENAME] = manifestRaw
 
         const saves: Record<string, AppSavePayload> = {}
         const corruptedProfileIds: string[] = []
@@ -508,7 +508,7 @@ export const useSyncStore = defineStore('sync', () => {
             try {
               const pRaw = await readGistFileContent(pFile)
               saves[id] = JSON.parse(pRaw) as AppSavePayload
-              lastSyncedHashes.value[pFilename] = pRaw
+              lastSyncedHashes[pFilename] = pRaw
             } catch (parseErr) {
               console.error(`Skipping corrupted Gist profile ${pFilename}:`, parseErr)
               corruptedProfileIds.push(id)
@@ -599,7 +599,7 @@ export const useSyncStore = defineStore('sync', () => {
       syncError.value = null
 
       try {
-        if ((deletedSnapshot.length > 0 || removeLegacyFile) && !hasLoadedRemoteFiles.value) {
+        if ((deletedSnapshot.length > 0 || removeLegacyFile) && !hasLoadedRemoteFiles) {
           await ensureRemoteFilenamesLoaded()
         }
 
@@ -609,7 +609,7 @@ export const useSyncStore = defineStore('sync', () => {
         for (const [profileId, payload] of Object.entries(dirtySnapshot)) {
           const fname = getProfileFilename(profileId)
           const content = JSON.stringify(payload)
-          if (lastSyncedHashes.value[fname] !== content) {
+          if (lastSyncedHashes[fname] !== content) {
             filesPayload[fname] = { content }
             hasChanges = true
           }
@@ -617,14 +617,14 @@ export const useSyncStore = defineStore('sync', () => {
 
         for (const deletedId of deletedSnapshot) {
           const fname = getProfileFilename(deletedId)
-          delete lastSyncedHashes.value[fname]
-          if (remoteFilenames.value.has(fname)) {
+          delete lastSyncedHashes[fname]
+          if (remoteFilenames.has(fname)) {
             filesPayload[fname] = null
             hasChanges = true
           }
         }
 
-        if (removeLegacyFile && remoteFilenames.value.has(LEGACY_GIST_FILENAME)) {
+        if (removeLegacyFile && remoteFilenames.has(LEGACY_GIST_FILENAME)) {
           filesPayload[LEGACY_GIST_FILENAME] = null
           hasChanges = true
         }
@@ -632,9 +632,9 @@ export const useSyncStore = defineStore('sync', () => {
         const manifest = buildManifestObject(profilesSnapshot, activeProfileId)
         const manifestContent = JSON.stringify(manifest, null, 2)
 
-        if (!hasChanges && lastSyncedHashes.value[MANIFEST_FILENAME]) {
+        if (!hasChanges && lastSyncedHashes[MANIFEST_FILENAME]) {
           try {
-            const prev = JSON.parse(lastSyncedHashes.value[MANIFEST_FILENAME]) as GistManifest
+            const prev = JSON.parse(lastSyncedHashes[MANIFEST_FILENAME]) as GistManifest
             if (
               JSON.stringify(prev.profiles) === JSON.stringify(manifest.profiles) &&
               prev.activeProfileId === manifest.activeProfileId
@@ -658,10 +658,10 @@ export const useSyncStore = defineStore('sync', () => {
 
         Object.entries(filesPayload).forEach(([fname, val]) => {
           if (val === null) {
-            remoteFilenames.value.delete(fname)
+            remoteFilenames.delete(fname)
           } else if (typeof val.content === 'string') {
-            lastSyncedHashes.value[fname] = val.content
-            remoteFilenames.value.add(fname)
+            lastSyncedHashes[fname] = val.content
+            remoteFilenames.add(fname)
           }
         })
         return true
@@ -681,9 +681,9 @@ export const useSyncStore = defineStore('sync', () => {
   }
 
   function invalidateSyncCache() {
-    lastSyncedHashes.value = {}
-    remoteFilenames.value = new Set()
-    hasLoadedRemoteFiles.value = false
+    lastSyncedHashes = {}
+    remoteFilenames = new Set()
+    hasLoadedRemoteFiles = false
   }
 
   return {

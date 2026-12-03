@@ -86,42 +86,51 @@ const handleStartPreRank = async () => {
 // --- Unified Raw Data Ingestion (Supports Text, Character[], Full Profile, and Full Workspace) ---
 const ingestRawString = async (rawText: string) => {
   try {
-    let maybeJson: unknown = null
+    let maybeJson: object | null = null
     try {
-      maybeJson = JSON.parse(rawText)
+      const parsed: unknown = JSON.parse(rawText)
+      if (parsed && typeof parsed === 'object') {
+        maybeJson = parsed
+      }
     } catch {
       // Not JSON; fall through to standard Mudae text parser
     }
 
-    if (isWorkspaceBackup(maybeJson)) {
-      const confirmed = await alerts.confirmAction(
-        `Restore full workspace backup containing ${maybeJson.profiles.length} profile(s)? This will replace your current local workspace.`,
-        'Restore Workspace Backup',
-      )
-      if (confirmed) {
-        await profileStore.importWorkspace(maybeJson)
-        alerts.showSuccess(`Restored ${maybeJson.profiles.length} profile(s)!`)
-      }
-      return
-    }
-
-    if (isFullProfileBackup(maybeJson)) {
-      if (hasCharacters.value) {
+    if (maybeJson) {
+      if (isWorkspaceBackup(maybeJson)) {
         const confirmed = await alerts.confirmAction(
-          `Replace "${activeProfileName.value}" with this Full Profile backup (${maybeJson.characters?.length ?? 0} character(s), tiers & state)?`,
-          'Restore Full Profile',
+          `Restore full workspace backup containing ${maybeJson.profiles.length} profile(s)? This will replace your current local workspace.`,
+          'Restore Workspace Backup',
         )
-        if (!confirmed) return
+        if (confirmed) {
+          await profileStore.importWorkspace(maybeJson)
+          alerts.showSuccess(`Restored ${maybeJson.profiles.length} profile(s)!`)
+        }
+        return
       }
 
-      await profileStore.importFullProfile(maybeJson)
-      alerts.showSuccess(`Restored profile into "${activeProfileName.value}"!`)
-      return
+      if (isFullProfileBackup(maybeJson)) {
+        if (hasCharacters.value) {
+          const confirmed = await alerts.confirmAction(
+            `Replace "${activeProfileName.value}" with this Full Profile backup (${maybeJson.characters?.length ?? 0} character(s), tiers & state)?`,
+            'Restore Full Profile',
+          )
+          if (!confirmed) return
+        }
+
+        await profileStore.importFullProfile(maybeJson)
+        alerts.showSuccess(`Restored profile into "${activeProfileName.value}"!`)
+        return
+      }
     }
 
-    characterStore.parseInputField(rawText)
+    const importedCount = characterStore.parseInputField(rawText)
+    if (importedCount === 0) {
+      alerts.showWarning('No characters were found in the provided input.')
+      return
+    }
     await profileStore.persistActiveProfile()
-    alerts.showSuccess('Import parsed and applied successfully!')
+    alerts.showSuccess(`Imported ${importedCount} character(s) successfully!`)
   } catch (error) {
     console.error(error)
     alerts.showError(
@@ -565,6 +574,7 @@ const toggleCloudSync = async () => {
       <button
         class="btn sync-btn"
         :class="{ connected: isCloudConnected, disconnected: !isCloudConnected }"
+        :disabled="syncStore.isSyncing"
         @click="toggleCloudSync"
         :title="isCloudConnected ? 'Disconnect GitHub Sync' : 'Connect to GitHub Gist'"
       >

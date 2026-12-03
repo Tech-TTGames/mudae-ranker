@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, nextTick } from 'vue'
 import { useCharacterStore } from './character'
 import { useRankStore } from './rank'
 import { useSyncStore, type CloudWorkspaceResult } from './sync'
@@ -33,8 +33,17 @@ export const useProfileStore = defineStore('profiles', () => {
   // --- State ---
   const allProfiles = ref<ProfileMeta[]>([])
   const activeProfileId = ref<string>('')
-  const isHydrating = ref<boolean>(true)
+  const hydrationDepth = ref<number>(0)
   const isReady = ref<boolean>(false)
+  const isHydrating = computed(() => !isReady.value || hydrationDepth.value > 0)
+
+  function beginHydration() {
+    hydrationDepth.value++
+  }
+
+  function endHydration() {
+    hydrationDepth.value = Math.max(0, hydrationDepth.value - 1)
+  }
 
   // --- Getters ---
   const profiles = computed(() =>
@@ -68,8 +77,8 @@ export const useProfileStore = defineStore('profiles', () => {
     }
   }
 
-  function applyPayloadToStores(payload?: Partial<AppSavePayload> | null) {
-    isHydrating.value = true
+  async function applyPayloadToStores(payload?: Partial<AppSavePayload> | null) {
+    beginHydration()
     try {
       // 1. Cleanly reset the transient session state from the previous profile
       rankStore.resetSessionState()
@@ -80,54 +89,56 @@ export const useProfileStore = defineStore('profiles', () => {
       if (!payload) {
         characterStore.characters = []
         characterStore.tierConfig = JSON.parse(JSON.stringify(DEFAULT_TIER_CONFIG))
-        return
-      }
-
-      // 2. Hydrate TierConfig & Characters
-      characterStore.tierConfig = payload.tierConfig?.length
-        ? JSON.parse(JSON.stringify(payload.tierConfig))
-        : JSON.parse(JSON.stringify(DEFAULT_TIER_CONFIG))
-
-      const chars = payload.characters || []
-      if (chars.length > 0) {
-        characterStore.updateAll(chars)
       } else {
-        characterStore.characters = []
-      }
+        // 2. Hydrate TierConfig & Characters
+        characterStore.tierConfig = payload.tierConfig?.length
+          ? JSON.parse(JSON.stringify(payload.tierConfig))
+          : JSON.parse(JSON.stringify(DEFAULT_TIER_CONFIG))
 
-      // 3. Restore Ranking Mode or Paused Session if applicable
-      if (typeof payload.appState?.maxSwissRounds === 'number') {
-        rankStore.maxSwissRounds = payload.appState.maxSwissRounds
-      }
+        const chars = payload.characters || []
+        if (chars.length > 0) {
+          characterStore.updateAll(chars)
+        } else {
+          characterStore.characters = []
+        }
 
-      const hasEnoughChars = characterStore.unskippedCharacters.length >= 2
-      const savedMode = payload.appState?.activeMode ?? AppMode.Edit
-      const savedLastMode =
-        payload.appState?.lastRankMode ??
-        (payload.appState?.rankingInProgress ? AppMode.RankFinite : null)
+        // 3. Restore Ranking Mode or Paused Session if applicable
+        if (typeof payload.appState?.maxSwissRounds === 'number') {
+          rankStore.maxSwissRounds = payload.appState.maxSwissRounds
+        }
 
-      if (savedMode === AppMode.RankFinite && hasEnoughChars) {
-        rankStore.mode = AppMode.RankFinite
-        rankStore.resumeRankMode()
-      } else if (savedMode === AppMode.Endless && hasEnoughChars) {
-        rankStore.startEndlessRank()
-      } else {
-        rankStore.mode = AppMode.Edit
-        if (
-          hasEnoughChars &&
-          (savedLastMode === AppMode.RankFinite || savedLastMode === AppMode.Endless)
-        ) {
-          rankStore.lastRankMode = savedLastMode
+        const hasEnoughChars = characterStore.unskippedCharacters.length >= 2
+        const savedMode = payload.appState?.activeMode ?? AppMode.Edit
+        const savedLastMode =
+          payload.appState?.lastRankMode ??
+          (payload.appState?.rankingInProgress ? AppMode.RankFinite : null)
+
+        if (savedMode === AppMode.RankFinite && hasEnoughChars) {
+          rankStore.mode = AppMode.RankFinite
+          rankStore.resumeRankMode()
+        } else if (savedMode === AppMode.Endless && hasEnoughChars) {
+          rankStore.startEndlessRank()
+        } else {
+          rankStore.mode = AppMode.Edit
+          if (
+            hasEnoughChars &&
+            (savedLastMode === AppMode.RankFinite || savedLastMode === AppMode.Endless)
+          ) {
+            rankStore.lastRankMode = savedLastMode
+          }
         }
       }
+
+      // Let Vue flush watchers while isHydrating is still true so autosave ignores hydration
+      await nextTick()
     } finally {
-      isHydrating.value = false
+      endHydration()
     }
   }
 
   // --- Initialization ---
   async function initializeProfiles(): Promise<AppSavePayload | undefined> {
-    isHydrating.value = true
+    beginHydration()
     try {
       const { profiles: loadedMetas, activeProfileId: initialId } = await ensureInitialDatabase(
         syncStore.deviceId,
@@ -136,11 +147,11 @@ export const useProfileStore = defineStore('profiles', () => {
       activeProfileId.value = initialId
 
       const activePayload = await getProfileSave(initialId)
-      applyPayloadToStores(activePayload)
+      await applyPayloadToStores(activePayload)
       return activePayload
     } finally {
-      isHydrating.value = false
       isReady.value = true
+      endHydration()
     }
   }
 
@@ -207,26 +218,41 @@ export const useProfileStore = defineStore('profiles', () => {
     const targetMeta = profiles.value.find((p) => p.id === targetId)
     if (!targetMeta) return false
 
-    // Flush outgoing profile first
-    await persistActiveProfile()
+    // Flush outgoing profile first before entering hydration
+    const outgoingId = activeProfileId.value
+    const outgoingPayload = await persistActiveProfile()
 
-    activeProfileId.value = targetId
-    localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, targetId)
+    beginHydration()
+    try {
+      activeProfileId.value = targetId
+      localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, targetId)
 
-    const targetSave = await getProfileSave(targetId)
-    applyPayloadToStores(targetSave)
+      const targetSave = await getProfileSave(targetId)
+      await applyPayloadToStores(targetSave)
+    } finally {
+      endHydration()
+    }
+
+    if (syncStore.githubToken && syncStore.gistId) {
+      const dirtySaves: Record<string, AppSavePayload> = {}
+      if (outgoingId && outgoingPayload) {
+        dirtySaves[outgoingId] = outgoingPayload
+      }
+      void syncStore.pushFilesToGist(allProfiles.value, activeProfileId.value, dirtySaves)
+    }
     return true
   }
 
   async function createProfile(name: string, seedPayload?: AppSavePayload): Promise<ProfileMeta> {
-    await persistActiveProfile()
+    const outgoingId = activeProfileId.value
+    const outgoingPayload = await persistActiveProfile()
 
     const now = Date.now()
     const newId = crypto.randomUUID()
     const payload: AppSavePayload = seedPayload ?? {
       appState: { rankingInProgress: false, activeMode: AppMode.Edit },
       characters: [],
-      tierConfig: JSON.parse(JSON.stringify(DEFAULT_TIER_CONFIG)),
+      tierConfig: structuredClone(DEFAULT_TIER_CONFIG),
       metadata: { timestamp: now, deviceId: syncStore.deviceId },
     }
 
@@ -242,12 +268,21 @@ export const useProfileStore = defineStore('profiles', () => {
     allProfiles.value.push(newMeta)
     await saveProfileRecord(newMeta, payload)
 
-    activeProfileId.value = newId
-    localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, newId)
-    applyPayloadToStores(payload)
+    beginHydration()
+    try {
+      activeProfileId.value = newId
+      localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, newId)
+      await applyPayloadToStores(payload)
+    } finally {
+      endHydration()
+    }
 
     if (syncStore.githubToken && syncStore.gistId) {
-      void syncStore.pushFilesToGist(allProfiles.value, activeProfileId.value, { [newId]: payload })
+      const dirtySaves: Record<string, AppSavePayload> = { [newId]: payload }
+      if (outgoingId && outgoingPayload) {
+        dirtySaves[outgoingId] = outgoingPayload
+      }
+      void syncStore.pushFilesToGist(allProfiles.value, activeProfileId.value, dirtySaves)
     }
 
     return newMeta
@@ -312,10 +347,15 @@ export const useProfileStore = defineStore('profiles', () => {
       await createProfile('Main Roster')
     } else if (activeProfileId.value === targetId) {
       const nextProfile = profiles.value[0]!
-      activeProfileId.value = nextProfile.id
-      localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, nextProfile.id)
-      const nextSave = await getProfileSave(nextProfile.id)
-      applyPayloadToStores(nextSave)
+      beginHydration()
+      try {
+        activeProfileId.value = nextProfile.id
+        localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, nextProfile.id)
+        const nextSave = await getProfileSave(nextProfile.id)
+        await applyPayloadToStores(nextSave)
+      } finally {
+        endHydration()
+      }
     }
 
     if (isCloudConnected) {
@@ -332,6 +372,7 @@ export const useProfileStore = defineStore('profiles', () => {
   }): Promise<{ transferred: number; skipped: number; targetName: string } | null> {
     const flagged = characterStore.flaggedCharacters
     if (flagged.length === 0) return null
+    if (opts.targetProfileId && opts.targetProfileId === activeProfileId.value) return null
 
     const now = Date.now()
     let targetId = opts.targetProfileId
@@ -392,6 +433,24 @@ export const useProfileStore = defineStore('profiles', () => {
         JSON.stringify(pickKeys(char, CHARACTER_KEYS)),
       )
       cloned.flag = false
+
+      if (cloned.linkedTo) {
+        const linkLower = cloned.linkedTo.trim().toLowerCase()
+        const hasLeader =
+          targetPayload.characters.some(
+            (c) =>
+              c.originalName.toLowerCase() === linkLower ||
+              c.minimizedName.toLowerCase() === linkLower,
+          ) ||
+          flagged.some(
+            (c) =>
+              c.id !== char.id &&
+              (c.originalName.toLowerCase() === linkLower ||
+                c.minimizedName.toLowerCase() === linkLower),
+          )
+        if (!hasLeader) cloned.linkedTo = ''
+      }
+
       if (opts.mode === 'copy') {
         cloned.id = crypto.randomUUID()
       }
@@ -456,8 +515,9 @@ export const useProfileStore = defineStore('profiles', () => {
 
   // --- Workspace Export / Import ---
   async function importFullProfile(payload: Partial<AppSavePayload>): Promise<void> {
-    applyPayloadToStores(payload)
+    await applyPayloadToStores(payload)
     await persistActiveProfile()
+    void syncActiveProfileToCloud()
   }
 
   async function exportWorkspace(): Promise<WorkspaceBackupPayload> {
@@ -466,7 +526,8 @@ export const useProfileStore = defineStore('profiles', () => {
   }
 
   async function importWorkspace(backup: WorkspaceBackupPayload): Promise<void> {
-    isHydrating.value = true
+    let needsFallbackProfile = false
+    beginHydration()
     try {
       await restoreWorkspaceBackup(backup)
       allProfiles.value = await getAllProfileMetas()
@@ -478,19 +539,21 @@ export const useProfileStore = defineStore('profiles', () => {
         activeProfileId.value = preferred.id
         localStorage.setItem(ACTIVE_PROFILE_STORAGE_KEY, preferred.id)
         const save = await getProfileSave(preferred.id)
-        applyPayloadToStores(save)
+        await applyPayloadToStores(save)
       } else {
-        isHydrating.value = false
-        await createProfile('Main Roster')
+        needsFallbackProfile = true
       }
+    } finally {
+      endHydration()
+    }
 
-      if (syncStore.githubToken && syncStore.gistId) {
-        syncStore.invalidateSyncCache()
-        await pushEntireWorkspaceToCloud()
-      }
-    } catch (err) {
-      isHydrating.value = false
-      throw err
+    if (needsFallbackProfile) {
+      await createProfile('Main Roster')
+    }
+
+    if (syncStore.githubToken && syncStore.gistId) {
+      syncStore.invalidateSyncCache()
+      await pushEntireWorkspaceToCloud()
     }
   }
 
@@ -513,7 +576,7 @@ export const useProfileStore = defineStore('profiles', () => {
         activeMeta.previewImages = extractPreviewImages(cloud.legacyPayload)
         activeMeta.updatedAt = now
         await saveProfileRecord(activeMeta, cloud.legacyPayload)
-        applyPayloadToStores(cloud.legacyPayload)
+        await applyPayloadToStores(cloud.legacyPayload)
         await pushEntireWorkspaceToCloud(true)
         return { outcome: 'pulled', missingProfiles: [] }
       }
@@ -525,7 +588,7 @@ export const useProfileStore = defineStore('profiles', () => {
         activeMeta.previewImages = extractPreviewImages(cloud.legacyPayload)
         activeMeta.updatedAt = Date.now()
         await saveProfileRecord(activeMeta, cloud.legacyPayload)
-        applyPayloadToStores(cloud.legacyPayload)
+        await applyPayloadToStores(cloud.legacyPayload)
         await pushEntireWorkspaceToCloud(true)
         return { outcome: 'pulled', missingProfiles: [] }
       } else {
@@ -542,9 +605,10 @@ export const useProfileStore = defineStore('profiles', () => {
 
     // Detect cross-device conflicts where cloud is newer on an existing non-empty local profile
     for (const [id, cMeta] of Object.entries(cloudProfiles)) {
+      const cloudDeviceId = cloud.saves[id]?.metadata?.deviceId ?? cloud.manifest.deviceId
       const lMeta = localMap.get(id)
       if (!lMeta) continue
-      if (cMeta.updatedAt > lMeta.updatedAt && cloud.manifest.deviceId !== syncStore.deviceId) {
+      if (cMeta.updatedAt > lMeta.updatedAt && cloudDeviceId !== syncStore.deviceId) {
         if (lMeta.characterCount > 0) {
           conflictNames.push(cMeta.name || lMeta.name)
         }
@@ -563,6 +627,7 @@ export const useProfileStore = defineStore('profiles', () => {
 
     // 1. Evaluate all profiles in Cloud Manifest
     for (const [id, cMeta] of Object.entries(cloudProfiles)) {
+      const cloudDeviceId = cloud.saves[id]?.metadata?.deviceId ?? cloud.manifest.deviceId
       const lMeta = localMap.get(id)
 
       if (!lMeta) {
@@ -577,7 +642,7 @@ export const useProfileStore = defineStore('profiles', () => {
       }
 
       if (cMeta.deletedAt && (!lMeta.deletedAt || cMeta.deletedAt > lMeta.updatedAt)) {
-        if (acceptCloudOnConflict || cloud.manifest.deviceId === syncStore.deviceId) {
+        if (acceptCloudOnConflict || cloudDeviceId === syncStore.deviceId) {
           await tombstoneProfileRecord(id)
         } else {
           const lSave = await getProfileSave(id)
@@ -589,7 +654,7 @@ export const useProfileStore = defineStore('profiles', () => {
       if (cMeta.updatedAt > lMeta.updatedAt) {
         if (
           acceptCloudOnConflict ||
-          cloud.manifest.deviceId === syncStore.deviceId ||
+          cloudDeviceId === syncStore.deviceId ||
           lMeta.characterCount === 0
         ) {
           const cSave = cloud.saves[id]
@@ -661,7 +726,7 @@ export const useProfileStore = defineStore('profiles', () => {
 
     if (activeProfileUpdatedFromCloud) {
       const freshSave = await getProfileSave(activeProfileId.value)
-      applyPayloadToStores(freshSave)
+      await applyPayloadToStores(freshSave)
     }
 
     if (missingCloudProfiles.length > 0) {

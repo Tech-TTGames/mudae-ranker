@@ -58,7 +58,7 @@ export const useRankStore = defineStore('rank', () => {
   // --- Helpers ---
   function getMatchupSignature(charA: Character | null, charB: Character | null): string {
     if (!charA || !charB) return ''
-    return [charA.originalName, charB.originalName].sort().join('::')
+    return [charA.id, charB.id].sort().join('::')
   }
 
   function recordMatchup(charA: Character, charB: Character) {
@@ -105,6 +105,7 @@ export const useRankStore = defineStore('rank', () => {
             placementState.value.target = char1
           }
           placementState.value.target.placementMatchesLeft++
+          placementState.value.history.delete(char2.id)
         }
       } else if (mode.value === AppMode.RankFinite) {
         if (char1.swissMatches) char1.swissMatches--
@@ -157,8 +158,10 @@ export const useRankStore = defineStore('rank', () => {
   function startPlacementMatches(queueToInsert: Character[]) {
     if (!queueToInsert || queueToInsert.length === 0) return false
 
+    undoStack.value = []
+    lastRankMode.value = null
     mode.value = AppMode.Placement
-    placementState.value.queue = queueToInsert
+    placementState.value.queue = [...queueToInsert]
     placementState.value.active = true
 
     return nextPlacementTarget()
@@ -168,6 +171,8 @@ export const useRankStore = defineStore('rank', () => {
     if (placementState.value.queue.length === 0) {
       placementState.value.active = false
       mode.value = AppMode.Edit
+      placementState.value.target = null
+      currentMatch.value = [null, null]
       characterStore.characters.forEach((c) => (c.flag = false))
       characterStore.sortArray()
       return false
@@ -193,7 +198,7 @@ export const useRankStore = defineStore('rank', () => {
       return nextPlacementTarget()
     }
 
-    let candidates = activeRoster.filter((c) => !placementState.value.history.has(c.originalName))
+    let candidates = activeRoster.filter((c) => !placementState.value.history.has(c.id))
     if (candidates.length === 0) {
       placementState.value.history.clear()
       candidates = activeRoster
@@ -245,6 +250,7 @@ export const useRankStore = defineStore('rank', () => {
 
     maxSwissRounds.value = intensityMap[intensity]
     swissHistory.value.clear()
+    undoStack.value = []
 
     return nextRankMatch()
   }
@@ -254,7 +260,10 @@ export const useRankStore = defineStore('rank', () => {
     const activePool = validChars.filter((c) => (c.swissMatches || 0) < maxSwissRounds.value)
 
     if (activePool.length < 2) {
-      pauseRankMode()
+      mode.value = AppMode.Edit
+      lastRankMode.value = null
+      currentMatch.value = [null, null]
+      characterStore.reapplyLinks()
       return false
     }
 
@@ -295,14 +304,20 @@ export const useRankStore = defineStore('rank', () => {
     const validChars = characterStore.unskippedCharacters
     if (validChars.length < 2) return false
 
+    undoStack.value = []
+    lastRankMode.value = null
     mode.value = AppMode.Endless
     return nextEndlessMatch()
   }
 
   function nextEndlessMatch(): boolean {
-    const validChars = characterStore.unskippedCharacters
+    const validChars = [...characterStore.unskippedCharacters]
+
     if (validChars.length < 2) {
-      pauseRankMode()
+      mode.value = AppMode.Edit
+      lastRankMode.value = null
+      currentMatch.value = [null, null]
+      characterStore.reapplyLinks()
       return false
     }
 
@@ -373,7 +388,7 @@ export const useRankStore = defineStore('rank', () => {
 
     // Mode-specific histories
     if (mode.value === AppMode.Placement) {
-      placementState.value.history.add(char2.originalName)
+      placementState.value.history.add(char2.id)
     } else if (mode.value === AppMode.RankFinite) {
       swissHistory.value.add(getMatchupSignature(char1, char2))
     }
