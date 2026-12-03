@@ -44,11 +44,15 @@ const startRename = (profile: ProfileMeta) => {
 }
 
 const commitRename = async (profileId: string) => {
-  if (editingName.value.trim()) {
-    await profileStore.renameProfile(profileId, editingName.value)
+  if (editingId.value !== profileId) return
+  const trimmed = editingName.value.trim()
+  const original = profileStore.profiles.find((p) => p.id === profileId)?.name
+  editingId.value = null
+
+  if (trimmed && trimmed !== original) {
+    await profileStore.renameProfile(profileId, trimmed)
     alerts.showSuccess('Profile renamed.')
   }
-  editingId.value = null
 }
 
 const handleDuplicate = async (profile: ProfileMeta) => {
@@ -77,7 +81,7 @@ const handleDelete = async (profile: ProfileMeta) => {
     <div class="modal-header">
       <div class="header-top">
         <h3>🗂️ Manage Profiles</h3>
-        <button class="close-icon" @click="emit('close')">✖</button>
+        <button class="close-icon" @click="emit('close')">✕</button>
       </div>
       <p class="subtitle">
         Each profile maintains its own isolated roster, OpenSkill ratings, and tier configuration.
@@ -145,7 +149,7 @@ const handleDelete = async (profile: ProfileMeta) => {
             📋
           </button>
           <button class="icon-btn danger" title="Delete Profile" @click="handleDelete(profile)">
-            🗑️
+            ✕
           </button>
         </div>
       </div>
@@ -327,17 +331,29 @@ const handleDelete = async (profile: ProfileMeta) => {
   border: 1px solid #4e5058;
   color: #dbdee1;
   border-radius: 4px;
-  padding: 6px 8px;
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
-  font-size: 12px;
-  transition: background-color 0.15s;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0;
+  transition:
+    background-color 0.15s,
+    border-color 0.15s,
+    color 0.15s;
 }
+
 .icon-btn:hover {
   background-color: #404249;
 }
+
 .icon-btn.danger:hover {
   background-color: rgba(218, 55, 60, 0.2);
   border-color: #da373c;
+  color: #fa777c;
 }
 
 .btn {

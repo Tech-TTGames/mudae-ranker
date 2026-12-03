@@ -324,7 +324,7 @@ const toggleCloudSync = async () => {
   <div class="controls-container">
     <!-- IO / Parsing Group -->
     <div class="dropdown">
-      <button class="btn parse-btn" @click="handleParseInput">📥 Import ▾</button>
+      <button class="btn parse-btn">📥 Import ▾</button>
       <div class="dropdown-content">
         <button @click="handleParseInput">📋 Paste Text / JSON</button>
         <button @click="triggerFileUpload">📂 Upload JSON / TXT File</button>
@@ -415,12 +415,22 @@ const toggleCloudSync = async () => {
       </div>
     </div>
 
-    <input
-      type="text"
-      v-model="characterStore.searchQuery"
-      class="search-input"
-      placeholder="Search roster..."
-    />
+    <div class="search-wrapper">
+      <input
+        type="text"
+        v-model="characterStore.searchQuery"
+        class="search-input"
+        placeholder="Search roster..."
+      />
+      <button
+        v-if="characterStore.searchQuery"
+        class="search-clear-btn"
+        title="Clear search"
+        @click="characterStore.searchQuery = ''"
+      >
+        ✕
+      </button>
+    </div>
 
     <!-- System Actions -->
     <div class="control-group system-group">
@@ -700,17 +710,48 @@ const toggleCloudSync = async () => {
 }
 
 .search-input {
+  width: 100%;
+  box-sizing: border-box;
   background-color: #1e1f22;
   color: #dbdee1;
   border: 1px solid #4e5058;
   border-radius: 4px;
-  padding: 8px 12px;
+  padding: 8px 28px 8px 12px;
   font-size: 13px;
   outline: none;
   min-width: 220px;
   font-family: inherit;
 }
+
 .search-input:focus {
   border-color: #5865f2;
+}
+
+.search-wrapper {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 1 1 220px;
+  max-width: 420px;
+}
+
+.search-wrapper .search-input {
+  padding-right: 28px;
+}
+
+.search-clear-btn {
+  position: absolute;
+  right: 6px;
+  background: transparent;
+  border: none;
+  color: #949ba4;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 2px 4px;
+  line-height: 1;
+}
+
+.search-clear-btn:hover {
+  color: #fff;
 }
 </style>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { watch, ref } from 'vue'
+import { watch, ref, computed, nextTick, onUnmounted } from 'vue'
 import { useDragAndDrop } from '@formkit/drag-and-drop/vue'
 import { handleEnd } from '@formkit/drag-and-drop'
 import { useCharacterStore } from '@/stores/character'
@@ -7,8 +7,6 @@ import CharacterCard from './CharacterCard.vue'
 import type { Character } from '@/types/character'
 
 const characterStore = useCharacterStore()
-const filteredCards = ref<InstanceType<typeof CharacterCard>[]>([])
-const gridCards = ref<InstanceType<typeof CharacterCard>[]>([])
 
 const [parentRef, characters] = useDragAndDrop(characterStore.characters, {
   group: 'roster',
@@ -67,38 +65,96 @@ const [parentRef, characters] = useDragAndDrop(characterStore.characters, {
     }
   },
 })
-const handleNavigate = (targetIndex: number, listType: 'filtered' | 'grid') => {
-  // 1. Get the logical data array to find the true target
-  const dataList = listType === 'filtered' ? characterStore.filteredCharacters : characters.value
 
-  // 2. Ensure the target index exists within the array bounds
-  if (targetIndex < 0 || targetIndex >= dataList.length) return
+// --- Shared Expanded Backdrop & Navigation ---
+const expandedCharId = ref<string | null>(null)
+const isSlotMounted = ref(false)
 
-  // 3. Grab the ID of the character we actually want to open
-  const targetId = dataList[targetIndex]!.id
+const activeList = computed<Character[]>(() =>
+  characterStore.searchQuery ? characterStore.filteredCharacters : characters.value,
+)
 
-  // 4. Get the scrambled array of Vue component instances
-  const refList = listType === 'filtered' ? filteredCards.value : gridCards.value
+const expandedIndex = computed(() => {
+  if (!expandedCharId.value) return -1
+  return activeList.value.findIndex((c) => c.id === expandedCharId.value)
+})
 
-  // 5. Iterate and match by ID, ignoring the unreliable array index
-  refList.forEach((card) => {
-    if (card?.characterId === targetId) {
-      card.openCard?.()
-    } else {
-      card.closeCard?.()
-    }
-  })
+const isBackdropOpen = computed(() => expandedIndex.value !== -1)
+
+const openCardById = async (id: string) => {
+  const wasOpen = isBackdropOpen.value
+  expandedCharId.value = id
+  if (!wasOpen) {
+    // Let #expanded-card-slot mount first before the child <Teleport> targets it
+    await nextTick()
+    isSlotMounted.value = true
+  }
 }
 
-// 2. Sync External Pinia changes (Parses/Imports) INTO FormKit
+const closeExpanded = () => {
+  isSlotMounted.value = false
+  expandedCharId.value = null
+}
+
+const navigateRelative = (delta: number) => {
+  const list = activeList.value
+  const currentIdx = expandedIndex.value
+  if (currentIdx === -1) return
+
+  const nextIdx = currentIdx + delta
+  // Keep exact non-wrapping boundary check from your original handleNavigate
+  if (nextIdx < 0 || nextIdx >= list.length) return
+
+  expandedCharId.value = list[nextIdx]!.id
+}
+
+const handleKeydown = (e: KeyboardEvent) => {
+  if (!isBackdropOpen.value) return
+
+  if (e.key === 'Escape') {
+    closeExpanded()
+    return
+  }
+
+  // Don't hijack left/right arrow keys while typing inside card text inputs
+  const tag = (e.target as HTMLElement | null)?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return
+
+  if (e.key === 'ArrowRight') {
+    e.preventDefault()
+    navigateRelative(1)
+  } else if (e.key === 'ArrowLeft') {
+    e.preventDefault()
+    navigateRelative(-1)
+  }
+}
+
+watch(isBackdropOpen, (open) => {
+  if (open) {
+    window.addEventListener('keydown', handleKeydown)
+  } else {
+    isSlotMounted.value = false
+    window.removeEventListener('keydown', handleKeydown)
+  }
+})
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleKeydown)
+})
+
+// Sync External Pinia changes (Parses/Imports/Profile Switches) INTO FormKit
 watch(
-  () => characterStore.characters.map((c: Character) => c.id).join(','),
-  (newStoreIdsStr) => {
-    const uiIdsStr = characters.value.map((c: Character) => c.id).join(',')
-    if (newStoreIdsStr !== uiIdsStr) {
-      characters.value.splice(0, characters.value.length, ...characterStore.characters)
+  () => characterStore.characters,
+  (storeChars) => {
+    const isOutOfSync =
+      storeChars.length !== characters.value.length ||
+      storeChars.some((c, idx) => c !== characters.value[idx])
+
+    if (isOutOfSync) {
+      characters.value.splice(0, characters.value.length, ...storeChars)
     }
   },
+  { deep: false },
 )
 </script>
 
@@ -116,10 +172,11 @@ watch(
       <CharacterCard
         v-for="(char, index) in characterStore.filteredCharacters"
         :key="char.id"
-        ref="filteredCards"
         :character="char"
         :index="index"
-        @open-adjacent="(targetIndex) => handleNavigate(targetIndex, 'filtered')"
+        :is-expanded="isSlotMounted && !!characterStore.searchQuery && expandedCharId === char.id"
+        @open="openCardById(char.id)"
+        @close="closeExpanded"
       />
     </div>
 
@@ -132,12 +189,38 @@ watch(
       <CharacterCard
         v-for="(char, index) in characters"
         :key="char.id"
-        ref="gridCards"
         :character="char"
         :index="index"
-        @open-adjacent="(targetIndex) => handleNavigate(targetIndex, 'grid')"
+        :is-expanded="isSlotMounted && !characterStore.searchQuery && expandedCharId === char.id"
+        @open="openCardById(char.id)"
+        @close="closeExpanded"
       />
     </div>
+
+    <!-- Single Shared Backdrop (never tears down blur when navigating cards) -->
+    <Teleport to="body">
+      <Transition name="fade">
+        <div v-if="isBackdropOpen" class="expanded-backdrop" @click.stop="closeExpanded">
+          <button
+            class="nav-btn prev-btn"
+            :disabled="expandedIndex <= 0"
+            @click.stop="navigateRelative(-1)"
+          >
+            &#10094;
+          </button>
+
+          <div id="expanded-card-slot" @click.stop></div>
+
+          <button
+            class="nav-btn next-btn"
+            :disabled="expandedIndex >= activeList.length - 1"
+            @click.stop="navigateRelative(1)"
+          >
+            &#10095;
+          </button>
+        </div>
+      </Transition>
+    </Teleport>
   </div>
 </template>
 
@@ -176,5 +259,49 @@ watch(
   transform: scale(1.05);
   box-shadow: 0 12px 24px rgba(0, 0, 0, 0.6);
   z-index: 100;
+}
+
+.expanded-backdrop {
+  position: fixed;
+  inset: 0;
+  background-color: rgba(0, 0, 0, 0.7);
+  backdrop-filter: blur(4px);
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.nav-btn {
+  background: rgba(0, 0, 0, 0.5);
+  color: white;
+  border: none;
+  font-size: 2rem;
+  padding: 1rem;
+  cursor: pointer;
+  border-radius: 8px;
+  transition:
+    background 0.2s ease,
+    opacity 0.2s ease;
+  margin: 0 1.5rem;
+}
+
+.nav-btn:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.8);
+}
+
+.nav-btn:disabled {
+  opacity: 0.25;
+  cursor: default;
+}
+
+.fade-enter-active,
+.fade-leave-active {
+  transition: opacity 0.2s ease;
+}
+
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
 }
 </style>

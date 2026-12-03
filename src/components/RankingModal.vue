@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, computed, ref } from 'vue'
+import { watch, onUnmounted, computed, ref } from 'vue'
 import { useRankStore } from '@/stores/rank'
 import { useCharacterStore } from '@/stores/character'
 import { AppMode } from '@/types/app'
@@ -10,6 +10,15 @@ const characterStore = useCharacterStore()
 
 // Track choice animations ('left', 'right', 'skip-left', 'skip-right')
 const animatingChoice = ref<string | null>(null)
+let choiceTimer: ReturnType<typeof setTimeout> | null = null
+
+const clearPendingChoice = () => {
+  if (choiceTimer !== null) {
+    clearTimeout(choiceTimer)
+    choiceTimer = null
+  }
+  animatingChoice.value = null
+}
 
 // Map to the store's tuple array
 const leftChar = computed(() => rankStore.currentMatch[0])
@@ -51,7 +60,12 @@ const chooseWinner = (winner: 'left' | 'right') => {
 
   animatingChoice.value = winner
 
-  setTimeout(() => {
+  choiceTimer = setTimeout(() => {
+    choiceTimer = null
+    if (!rankStore.isRankingInProgress) {
+      animatingChoice.value = null
+      return
+    }
     if (winner === 'left') rankStore.resolveMatch(0)
     else if (winner === 'right') rankStore.resolveMatch(1)
 
@@ -64,7 +78,12 @@ const skipCharacter = (side: 'left' | 'right') => {
 
   animatingChoice.value = `skip-${side}`
 
-  setTimeout(() => {
+  choiceTimer = setTimeout(() => {
+    choiceTimer = null
+    if (!rankStore.isRankingInProgress) {
+      animatingChoice.value = null
+      return
+    }
     rankStore.skipParticipant(side === 'left' ? 0 : 1)
     animatingChoice.value = null
   }, 200)
@@ -77,13 +96,20 @@ const triggerUndo = () => {
   }
 }
 
+const handlePause = () => {
+  clearPendingChoice()
+  rankStore.pauseRankMode()
+}
+
 // --- Keyboard Event Handler ---
 const handleKeyDown = (event: KeyboardEvent) => {
+  if (!rankStore.isRankingInProgress) return
+
   const target = event.target as HTMLElement | null
   if (target && ['INPUT', 'TEXTAREA'].includes(target.tagName)) return
 
-  // Trap Ctrl+Z for Undo
-  if (event.ctrlKey && event.key === 'z') {
+  // Trap Ctrl+Z / Cmd+Z for Undo
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
     event.preventDefault()
     triggerUndo()
     return
@@ -120,16 +146,26 @@ const handleKeyDown = (event: KeyboardEvent) => {
 
     case 'Escape':
       event.preventDefault()
-      rankStore.pauseRankMode()
+      handlePause()
       break
   }
 }
 
-onMounted(() => {
-  window.addEventListener('keydown', handleKeyDown)
-})
+watch(
+  () => rankStore.isRankingInProgress,
+  (active) => {
+    if (active) {
+      window.addEventListener('keydown', handleKeyDown)
+    } else {
+      clearPendingChoice()
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  },
+  { immediate: true },
+)
 
 onUnmounted(() => {
+  clearPendingChoice()
   window.removeEventListener('keydown', handleKeyDown)
 })
 </script>
@@ -147,7 +183,7 @@ onUnmounted(() => {
             <button class="undo-btn" :disabled="!rankStore.canUndo" @click="triggerUndo">
               ⮌ Undo
             </button>
-            <button class="close-btn" @click="rankStore.pauseRankMode">✕</button>
+            <button class="close-btn" @click="handlePause">✕</button>
           </div>
         </div>
 
