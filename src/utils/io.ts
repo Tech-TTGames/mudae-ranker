@@ -40,7 +40,11 @@ export function isWorkspaceBackup(data: unknown): data is WorkspaceBackupPayload
       meta !== null &&
       typeof meta.id === 'string' &&
       meta.id.trim() !== '' &&
-      typeof meta.name === 'string',
+      typeof meta.name === 'string' &&
+      typeof meta.characterCount === 'number' &&
+      Array.isArray(meta.previewImages) &&
+      typeof meta.createdAt === 'number' &&
+      typeof meta.updatedAt === 'number',
   )
 }
 

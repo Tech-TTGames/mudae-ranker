@@ -491,6 +491,7 @@ export const useRankStore = defineStore('rank', () => {
     currentMatch.value = [null, null]
     recentMatchups.value = []
     undoStack.value = []
+    maxSwissRounds.value = 3
     swissHistory.value.clear()
     placementState.value = {
       active: false,

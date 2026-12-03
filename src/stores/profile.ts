@@ -47,11 +47,16 @@ export const useProfileStore = defineStore('profiles', () => {
 
   // --- Core Payload Builders ---
   function buildCurrentSavePayload(timestamp = Date.now()): AppSavePayload {
+    const persistedMode = rankStore.mode === AppMode.Placement ? AppMode.Edit : rankStore.mode
+    const persistedLastMode =
+      rankStore.lastRankMode === AppMode.Placement ? null : rankStore.lastRankMode
+    const persistedInProgress = persistedMode !== AppMode.Edit || persistedLastMode !== null
+
     return {
       appState: {
-        rankingInProgress: rankStore.isRankingInProgress,
-        activeMode: rankStore.mode,
-        lastRankMode: rankStore.lastRankMode,
+        rankingInProgress: persistedInProgress,
+        activeMode: persistedMode,
+        lastRankMode: persistedLastMode,
         maxSwissRounds: rankStore.maxSwissRounds,
       },
       characters: characterStore.characters.map((char) => pickKeys(char, CHARACTER_KEYS)),
@@ -123,16 +128,20 @@ export const useProfileStore = defineStore('profiles', () => {
   // --- Initialization ---
   async function initializeProfiles(): Promise<AppSavePayload | undefined> {
     isHydrating.value = true
-    const { profiles: loadedMetas, activeProfileId: initialId } = await ensureInitialDatabase(
-      syncStore.deviceId,
-    )
-    allProfiles.value = loadedMetas
-    activeProfileId.value = initialId
+    try {
+      const { profiles: loadedMetas, activeProfileId: initialId } = await ensureInitialDatabase(
+        syncStore.deviceId,
+      )
+      allProfiles.value = loadedMetas
+      activeProfileId.value = initialId
 
-    const activePayload = await getProfileSave(initialId)
-    applyPayloadToStores(activePayload)
-    isReady.value = true
-    return activePayload
+      const activePayload = await getProfileSave(initialId)
+      applyPayloadToStores(activePayload)
+      return activePayload
+    } finally {
+      isHydrating.value = false
+      isReady.value = true
+    }
   }
 
   // --- Persistence ---
@@ -428,10 +437,10 @@ export const useProfileStore = defineStore('profiles', () => {
         characterStore.massDeleteFlagged()
       }
       for (const c of skippedChars) c.flag = true
-      activePayload = await persistActiveProfile(now)
     } else {
       characterStore.clearAllFlags()
     }
+    activePayload = await persistActiveProfile(now)
 
     // 5. Push both updated profiles to GitHub Gist in one batch if Cloud Sync is connected
     if (syncStore.githubToken && syncStore.gistId) {
@@ -491,7 +500,7 @@ export const useProfileStore = defineStore('profiles', () => {
   async function reconcileCloudWorkspace(
     cloud: CloudWorkspaceResult,
     resolveConflict: (conflicts: string[]) => Promise<boolean>,
-  ): Promise<'pulled' | 'pushed' | 'merged' | 'noop'> {
+  ): Promise<{ outcome: 'pulled' | 'pushed' | 'merged' | 'noop'; missingProfiles: string[] }> {
     // Handle Legacy v1 single-file Gist upgrade
     if (!cloud.manifest && cloud.legacyPayload) {
       const currentSave = await getProfileSave(activeProfileId.value)
@@ -506,7 +515,7 @@ export const useProfileStore = defineStore('profiles', () => {
         await saveProfileRecord(activeMeta, cloud.legacyPayload)
         applyPayloadToStores(cloud.legacyPayload)
         await pushEntireWorkspaceToCloud(true)
-        return 'pulled'
+        return { outcome: 'pulled', missingProfiles: [] }
       }
 
       const useCloud = await resolveConflict(['Legacy Cloud Save vs Local Profile'])
@@ -518,14 +527,14 @@ export const useProfileStore = defineStore('profiles', () => {
         await saveProfileRecord(activeMeta, cloud.legacyPayload)
         applyPayloadToStores(cloud.legacyPayload)
         await pushEntireWorkspaceToCloud(true)
-        return 'pulled'
+        return { outcome: 'pulled', missingProfiles: [] }
       } else {
         await pushEntireWorkspaceToCloud(true)
-        return 'pushed'
+        return { outcome: 'pushed', missingProfiles: [] }
       }
     }
 
-    if (!cloud.manifest) return 'noop'
+    if (!cloud.manifest) return { outcome: 'noop', missingProfiles: [] }
 
     const cloudProfiles = cloud.manifest.profiles || {}
     const localMap = new Map(allProfiles.value.map((p) => [p.id, p]))
@@ -549,6 +558,7 @@ export const useProfileStore = defineStore('profiles', () => {
 
     const dirtyLocalToPush: Record<string, AppSavePayload> = {}
     const deletedLocalToPush: string[] = []
+    const missingCloudProfiles: string[] = []
     let activeProfileUpdatedFromCloud = false
 
     // 1. Evaluate all profiles in Cloud Manifest
@@ -556,11 +566,12 @@ export const useProfileStore = defineStore('profiles', () => {
       const lMeta = localMap.get(id)
 
       if (!lMeta) {
-        // Brand-new profile from another device
         if (cMeta.deletedAt) {
           await saveProfileRecord(cMeta)
         } else if (cloud.saves[id]) {
           await saveProfileRecord(cMeta, cloud.saves[id])
+        } else {
+          missingCloudProfiles.push(cMeta.name || id)
         }
         continue
       }
@@ -585,6 +596,8 @@ export const useProfileStore = defineStore('profiles', () => {
           if (cSave) {
             await saveProfileRecord(cMeta, cSave)
             if (id === activeProfileId.value) activeProfileUpdatedFromCloud = true
+          } else {
+            missingCloudProfiles.push(cMeta.name || id)
           }
         } else {
           lMeta.updatedAt = Date.now()
@@ -651,6 +664,12 @@ export const useProfileStore = defineStore('profiles', () => {
       applyPayloadToStores(freshSave)
     }
 
+    if (missingCloudProfiles.length > 0) {
+      return {
+        outcome: activeProfileUpdatedFromCloud ? 'pulled' : 'noop',
+        missingProfiles: missingCloudProfiles,
+      }
+    }
     if (Object.keys(dirtyLocalToPush).length > 0 || deletedLocalToPush.length > 0) {
       await syncStore.pushFilesToGist(
         allProfiles.value,
@@ -658,10 +677,13 @@ export const useProfileStore = defineStore('profiles', () => {
         dirtyLocalToPush,
         deletedLocalToPush,
       )
-      return activeProfileUpdatedFromCloud ? 'merged' : 'pushed'
+      return { outcome: activeProfileUpdatedFromCloud ? 'merged' : 'pushed', missingProfiles: [] }
     }
 
-    return activeProfileUpdatedFromCloud ? 'pulled' : 'noop'
+    return {
+      outcome: activeProfileUpdatedFromCloud ? 'pulled' : 'noop',
+      missingProfiles: [],
+    }
   }
 
   return {

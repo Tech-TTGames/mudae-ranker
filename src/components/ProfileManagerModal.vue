@@ -105,7 +105,12 @@ const handleDelete = async (profile: ProfileMeta) => {
         :key="profile.id"
         class="profile-row"
         :class="{ active: profile.id === profileStore.activeProfileId }"
+        role="button"
+        tabindex="0"
+        :aria-current="profile.id === profileStore.activeProfileId ? 'true' : undefined"
         @click="handleSwitch(profile)"
+        @keydown.enter.self="handleSwitch(profile)"
+        @keydown.space.self.prevent="handleSwitch(profile)"
       >
         <div class="preview-stack">
           <template v-if="profile.previewImages.length > 0">
@@ -246,6 +251,11 @@ const handleDelete = async (profile: ProfileMeta) => {
 .profile-row:hover {
   background-color: #232428;
   border-color: #4e5058;
+}
+
+.profile-row:focus-visible {
+  outline: 2px solid #5865f2;
+  outline-offset: 1px;
 }
 
 .profile-row.active {

@@ -15,6 +15,7 @@ import {
   isFullProfileBackup,
   slugifyFilename,
 } from '@/utils/io'
+import { AppMode } from '@/types/app'
 import TierConfigModal from './TierConfigModal.vue'
 import ProfileManagerModal from './ProfileManagerModal.vue'
 import FixMergeModal from './FixMergeModal.vue'
@@ -85,35 +86,37 @@ const handleStartPreRank = async () => {
 // --- Unified Raw Data Ingestion (Supports Text, Character[], Full Profile, and Full Workspace) ---
 const ingestRawString = async (rawText: string) => {
   try {
-    // Check if the user pasted/uploaded a full multi-profile Workspace Backup
+    let maybeJson: unknown = null
     try {
-      const maybeJson = JSON.parse(rawText)
-      if (isWorkspaceBackup(maybeJson)) {
-        const confirmed = await alerts.confirmAction(
-          `Restore full workspace backup containing ${maybeJson.profiles.length} profile(s)? This will replace your current local workspace.`,
-          'Restore Workspace Backup',
-        )
-        if (confirmed) {
-          await profileStore.importWorkspace(maybeJson)
-          alerts.showSuccess(`Restored ${maybeJson.profiles.length} profile(s)!`)
-        }
-        return
-      }
-      if (isFullProfileBackup(maybeJson)) {
-        if (hasCharacters.value) {
-          const confirmed = await alerts.confirmAction(
-            `Replace "${activeProfileName.value}" with this Full Profile backup (${maybeJson.characters?.length ?? 0} character(s), tiers & state)?`,
-            'Restore Full Profile',
-          )
-          if (!confirmed) return
-        }
-
-        await profileStore.importFullProfile(maybeJson)
-        alerts.showSuccess(`Restored profile into "${activeProfileName.value}"!`)
-        return
-      }
+      maybeJson = JSON.parse(rawText)
     } catch {
-      // Not JSON or not workspace backup; delegate to standard character/profile parser
+      // Not JSON; fall through to standard Mudae text parser
+    }
+
+    if (isWorkspaceBackup(maybeJson)) {
+      const confirmed = await alerts.confirmAction(
+        `Restore full workspace backup containing ${maybeJson.profiles.length} profile(s)? This will replace your current local workspace.`,
+        'Restore Workspace Backup',
+      )
+      if (confirmed) {
+        await profileStore.importWorkspace(maybeJson)
+        alerts.showSuccess(`Restored ${maybeJson.profiles.length} profile(s)!`)
+      }
+      return
+    }
+
+    if (isFullProfileBackup(maybeJson)) {
+      if (hasCharacters.value) {
+        const confirmed = await alerts.confirmAction(
+          `Replace "${activeProfileName.value}" with this Full Profile backup (${maybeJson.characters?.length ?? 0} character(s), tiers & state)?`,
+          'Restore Full Profile',
+        )
+        if (!confirmed) return
+      }
+
+      await profileStore.importFullProfile(maybeJson)
+      alerts.showSuccess(`Restored profile into "${activeProfileName.value}"!`)
+      return
     }
 
     characterStore.parseInputField(rawText)
@@ -121,7 +124,11 @@ const ingestRawString = async (rawText: string) => {
     alerts.showSuccess('Import parsed and applied successfully!')
   } catch (error) {
     console.error(error)
-    alerts.showError('Failed to parse input data. Check the console for details.')
+    alerts.showError(
+      error instanceof Error
+        ? error.message
+        : 'Failed to parse input data. Check the console for details.',
+    )
   }
 }
 
@@ -320,15 +327,20 @@ const handleExportCharactersJSON = () => {
 
 const handleExportFullProfileJSON = () => {
   const slug = slugifyFilename(activeProfileName.value)
+  const persistedMode = rankStore.mode === AppMode.Placement ? AppMode.Edit : rankStore.mode
+  const persistedLastMode =
+    rankStore.lastRankMode === AppMode.Placement ? null : rankStore.lastRankMode
+  const persistedInProgress = persistedMode !== AppMode.Edit || persistedLastMode !== null
+
   exportFullAppStateToJson(
     characterStore.characters,
-    rankStore.mode,
-    rankStore.isRankingInProgress,
+    persistedMode,
+    persistedInProgress,
     characterStore.tierConfig,
     syncStore.deviceId,
     `mudae-${slug}-full.json`,
-    rankStore.lastRankMode,
-    rankStore.maxSwissRounds
+    persistedLastMode,
+    rankStore.maxSwissRounds,
   )
   alerts.showSuccess('Full Profile JSON downloaded!')
 }
@@ -394,6 +406,7 @@ const handleReset = async () => {
   )
   if (confirmed) {
     rankStore.resetSessionState()
+    characterStore.closeFixMerge()
     characterStore.characters = []
     await profileStore.persistActiveProfile()
     alerts.showSuccess(`"${activeProfileName.value}" roster reset.`)

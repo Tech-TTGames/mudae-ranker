@@ -292,23 +292,22 @@ export const useCharacterStore = defineStore('characters', () => {
     if (!targetCharacterName || targetCharacterName.trim() === '') return 0
 
     const searchLower = targetCharacterName.trim().toLowerCase()
-    let finalLinkText = targetCharacterName.trim()
 
     // Search for the target character to get their precise minimized name
     const leader = characters.value.find(
       (char) =>
         (char.originalName && char.originalName.toLowerCase() === searchLower) ||
-        (char.minimizedName && char.minimizedName.toLowerCase() === searchLower),
+        (char.minimizedName && char.minimizedName.toLowerCase() === searchLower) ||
+        (char.name && char.name.toLowerCase() === searchLower),
     )
 
-    if (leader) {
-      finalLinkText = leader.minimizedName
-    }
+    if (!leader) return 0
 
     let updatedCount = 0
     bulkActionTargetList.value.forEach((c) => {
+      if (c.id === leader.id) return
       c.skip = true
-      c.linkedTo = finalLinkText
+      c.linkedTo = leader.minimizedName
       updatedCount++
     })
 
@@ -332,12 +331,14 @@ export const useCharacterStore = defineStore('characters', () => {
    * if legacy rating inflation or variance collapse is detected, preserving ordinal intent.
    */
   function conditionallyReplaneRoster(characters: Character[], bypassDiagnostics = false) {
-    if (characters.length === 0) return
+    type LegacyCharacter = Character & { score?: number }
+    const activeRoster = characters.filter((c) => !c.linkedTo) as LegacyCharacter[]
+    if (activeRoster.length === 0) return
 
-    // 1. Diagnostics: Detect severe macroeconomic inflation or deflation
-    const globalMu = characters.reduce((sum, c) => sum + c.mu, 0) / characters.length
-    const maxMu = Math.max(...characters.map((c) => c.mu))
-    const hasLegacyScore = characters.some((c) => 'score' in c && typeof c.score === 'number')
+    // 1. Diagnostics: Detect severe macroeconomic inflation or deflation on independent cards
+    const globalMu = activeRoster.reduce((sum, c) => sum + c.mu, 0) / activeRoster.length
+    const maxMu = Math.max(...activeRoster.map((c) => c.mu))
+    const hasLegacyScore = activeRoster.some((c) => 'score' in c && typeof c.score === 'number')
 
     // Thresholds: Legacy score exists, global average drifted > 2 points, or mu exceeds 50
     const isCorrupted = hasLegacyScore || Math.abs(globalMu - 25.0) > 2.0 || maxMu > 50.0
@@ -357,9 +358,6 @@ export const useCharacterStore = defineStore('characters', () => {
     // 2. Snapshot the user's intended ordinal hierarchy
     // Excludes LINKED characters (who derive stats dynamically), but INCLUDE SKIPPED characters
     // so their frozen ratings are also properly sanitized and centered.
-    type LegacyCharacter = Character & { score?: number }
-
-    const activeRoster = characters.filter((c) => !c.linkedTo) as LegacyCharacter[]
     activeRoster.sort((a, b) => {
       if (hasLegacyScore && typeof b.score === 'number' && typeof a.score === 'number') {
         return b.score - a.score

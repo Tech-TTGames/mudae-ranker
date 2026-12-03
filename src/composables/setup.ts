@@ -16,7 +16,7 @@ export function useAppBoot() {
   const syncStore = useSyncStore()
   const profileStore = useProfileStore()
   const { isHydrating } = storeToRefs(profileStore)
-  const { showSuccess, showError, confirmAction } = useAlerts()
+  const { showSuccess, showError, showWarning, confirmAction } = useAlerts()
 
   // Reactive state snapshot watched by AutoSave (excludes volatile timestamp!)
   const watchableState = () => ({
@@ -55,7 +55,12 @@ export function useAppBoot() {
 
   const bootApplication = async () => {
     // 1. Initialize IndexedDB & Hydrate Active Profile
-    await profileStore.initializeProfiles()
+    try {
+      await profileStore.initializeProfiles()
+    } catch {
+      showError('Failed to load local workspace storage. Check browser storage settings.')
+      return
+    }
 
     // 2. Check GitHub OAuth Redirect
     const callback = await syncStore.consumeOAuthCallback()
@@ -99,15 +104,21 @@ export function useAppBoot() {
 
         const cloudWorkspace = await syncStore.pullWorkspaceFromGist()
         if (cloudWorkspace) {
-          const outcome = await profileStore.reconcileCloudWorkspace(
+          const { outcome, missingProfiles } = await profileStore.reconcileCloudWorkspace(
             cloudWorkspace,
             promptCloudConflict,
           )
-          showSuccess(
-            outcome === 'pulled' || outcome === 'merged'
-              ? 'Connected! Synced your profiles with GitHub Cloud.'
-              : 'Connected! Updated GitHub Cloud with your local profiles.',
-          )
+          if (missingProfiles.length > 0) {
+            showWarning(
+              `Connected, but cloud sync skipped missing or corrupted profile(s): ${missingProfiles.join(', ')}.`,
+            )
+          } else {
+            showSuccess(
+              outcome === 'pulled' || outcome === 'merged'
+                ? 'Connected! Synced your profiles with GitHub Cloud.'
+                : 'Connected! Updated GitHub Cloud with your local profiles.',
+            )
+          }
         }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : 'Network link failed.'
@@ -121,11 +132,15 @@ export function useAppBoot() {
       try {
         const cloudWorkspace = await syncStore.pullWorkspaceFromGist()
         if (cloudWorkspace) {
-          const outcome = await profileStore.reconcileCloudWorkspace(
+          const { outcome, missingProfiles } = await profileStore.reconcileCloudWorkspace(
             cloudWorkspace,
             promptCloudConflict,
           )
-          if (outcome === 'pulled' || outcome === 'merged') {
+          if (missingProfiles.length > 0) {
+            showWarning(
+              `Cloud sync skipped missing or corrupted profile(s): ${missingProfiles.join(', ')}.`,
+            )
+          } else if (outcome === 'pulled' || outcome === 'merged') {
             showSuccess('☁️ Synced latest profile updates from cloud.')
           }
         }

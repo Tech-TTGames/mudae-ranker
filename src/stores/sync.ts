@@ -28,6 +28,9 @@ export type OAuthCallbackResult =
   | { status: 'authorized'; token: string; refreshToken?: string; expiresIn?: number }
   | { status: 'error'; message: string }
 
+type RefreshResult =
+  { status: 'ok'; token: string } | { status: 'revoked' } | { status: 'transient'; message: string }
+
 export const useSyncStore = defineStore('sync', () => {
   // --- Configuration ---
   const APP_CLIENT_ID = 'Iv23likoa1dq7SF8pdRm'
@@ -52,7 +55,19 @@ export const useSyncStore = defineStore('sync', () => {
 
   // Holds newly exchanged refresh metadata until `setCredentials` commits the session
   let pendingTokenMeta: { token: string; refreshToken?: string; expiresIn?: number } | null = null
-  let inflightRefresh: Promise<string | null> | null = null
+  let inflightRefresh: Promise<RefreshResult> | null = null
+  let pushQueue: Promise<unknown> = Promise.resolve()
+  let activeSyncCount = 0
+
+  function beginSync() {
+    activeSyncCount++
+    isSyncing.value = true
+  }
+
+  function endSync() {
+    activeSyncCount = Math.max(0, activeSyncCount - 1)
+    isSyncing.value = activeSyncCount > 0
+  }
 
   // --- Helpers ---
   function getOrCreateDeviceId(): string {
@@ -129,11 +144,11 @@ export const useSyncStore = defineStore('sync', () => {
    * Rotates an expired access token via the backend worker using the stored refresh token.
    * Serialized via `inflightRefresh` so concurrent requests share a single rotation.
    */
-  async function refreshAccessToken(): Promise<string | null> {
-    if (!refreshToken.value) return null
+  async function refreshAccessToken(): Promise<RefreshResult> {
+    if (!refreshToken.value) return { status: 'revoked' }
     if (inflightRefresh) return inflightRefresh
 
-    inflightRefresh = (async () => {
+    inflightRefresh = (async (): Promise<RefreshResult> => {
       try {
         const response = await fetch(WORKER_URL, {
           method: 'POST',
@@ -150,7 +165,10 @@ export const useSyncStore = defineStore('sync', () => {
           try {
             data = JSON.parse(raw)
           } catch {
-            return null
+            return {
+              status: 'transient',
+              message: `Auth refresh returned invalid response (${response.status}).`,
+            }
           }
         }
 
@@ -160,16 +178,24 @@ export const useSyncStore = defineStore('sync', () => {
             refresh_token: data.refresh_token,
             expires_in: data.expires_in,
           })
-          return data.access_token
+          return { status: 'ok', token: data.access_token }
         }
 
         // Only wipe credentials on definitive auth/token rejection, not transient 5xx outages
         if (response.status === 401 || response.status === 422) {
           clearCredentials()
+          return { status: 'revoked' }
         }
-        return null
+
+        return {
+          status: 'transient',
+          message: `Temporary auth refresh error (${response.status}). Will retry later.`,
+        }
       } catch {
-        return null
+        return {
+          status: 'transient',
+          message: 'Network error during auth refresh. Keeping your session.',
+        }
       } finally {
         inflightRefresh = null
       }
@@ -188,10 +214,10 @@ export const useSyncStore = defineStore('sync', () => {
       tokenExpiresAt.value > 0 && Date.now() >= tokenExpiresAt.value - REFRESH_BUFFER_MS
 
     if (needsRefresh && refreshToken.value) {
-      const refreshed = await refreshAccessToken()
-      if (refreshed) return refreshed
-      // If refresh failed with 401/422, credentials were cleared above
-      if (!githubToken.value) return ''
+      const res = await refreshAccessToken()
+      if (res.status === 'ok') return res.token
+      if (res.status === 'transient') throw new Error(res.message)
+      return ''
     }
 
     return githubToken.value
@@ -217,9 +243,13 @@ export const useSyncStore = defineStore('sync', () => {
     let response = await fetch(url, { ...init, headers: buildHeaders(token) })
 
     if (response.status === 401 && refreshToken.value) {
-      const refreshed = await refreshAccessToken()
-      if (refreshed) {
-        response = await fetch(url, { ...init, headers: buildHeaders(refreshed) })
+      const res = await refreshAccessToken()
+      if (res.status === 'ok') {
+        response = await fetch(url, { ...init, headers: buildHeaders(res.token) })
+      } else if (res.status === 'transient') {
+        throw new Error(res.message)
+      } else {
+        throw new Error('GitHub authorization expired or was revoked. Please reconnect GitHub.')
       }
     }
 
@@ -444,7 +474,7 @@ export const useSyncStore = defineStore('sync', () => {
   async function pullWorkspaceFromGist(): Promise<CloudWorkspaceResult | null> {
     if (!githubToken.value || !gistId.value) return null
 
-    isSyncing.value = true
+    beginSync()
     syncError.value = null
     const cacheBuster = Date.now()
 
@@ -483,6 +513,9 @@ export const useSyncStore = defineStore('sync', () => {
               console.error(`Skipping corrupted Gist profile ${pFilename}:`, parseErr)
               corruptedProfileIds.push(id)
             }
+          } else {
+            console.error(`Missing Gist profile file ${pFilename} referenced in manifest.`)
+            corruptedProfileIds.push(id)
           }
         }
 
@@ -504,7 +537,7 @@ export const useSyncStore = defineStore('sync', () => {
       syncError.value = msg
       return null
     } finally {
-      isSyncing.value = false
+      endSync()
     }
   }
 
@@ -545,96 +578,106 @@ export const useSyncStore = defineStore('sync', () => {
    * Partial PATCH: Pushes ONLY `manifest.json` + dirty/deleted `profile_<id>.json` files.
    * Untouched profiles in the Gist are left completely untouched on GitHub's servers.
    */
-  async function pushFilesToGist(
+  function pushFilesToGist(
     allProfiles: ProfileMeta[],
     activeProfileId: string,
     dirtySaves: Record<string, AppSavePayload>,
     deletedProfileIds: string[] = [],
     removeLegacyFile = false,
   ): Promise<boolean> {
-    if (!githubToken.value || !gistId.value) return false
+    if (!githubToken.value || !gistId.value) return Promise.resolve(false)
 
-    isSyncing.value = true
-    syncError.value = null
+    // Snapshot inputs at call time so queued writes stay deterministic in FIFO order
+    const profilesSnapshot: ProfileMeta[] = JSON.parse(JSON.stringify(allProfiles))
+    const dirtySnapshot: Record<string, AppSavePayload> = JSON.parse(JSON.stringify(dirtySaves))
+    const deletedSnapshot = [...deletedProfileIds]
 
-    try {
-      // If we are about to send file deletions before ever pulling in this session,
-      // fetch remote file keys first so we never send `null` for a non-existent Gist file (HTTP 422).
-      if ((deletedProfileIds.length > 0 || removeLegacyFile) && !hasLoadedRemoteFiles.value) {
-        await ensureRemoteFilenamesLoaded()
-      }
+    const run = async (): Promise<boolean> => {
+      if (!githubToken.value || !gistId.value) return false
 
-      const filesPayload: Record<string, { content: string } | null> = {}
-      let hasChanges = false
+      beginSync()
+      syncError.value = null
 
-      for (const [profileId, payload] of Object.entries(dirtySaves)) {
-        const fname = getProfileFilename(profileId)
-        const content = JSON.stringify(payload)
-        if (lastSyncedHashes.value[fname] !== content) {
-          filesPayload[fname] = { content }
-          hasChanges = true
+      try {
+        if ((deletedSnapshot.length > 0 || removeLegacyFile) && !hasLoadedRemoteFiles.value) {
+          await ensureRemoteFilenamesLoaded()
         }
-      }
 
-      for (const deletedId of deletedProfileIds) {
-        const fname = getProfileFilename(deletedId)
-        delete lastSyncedHashes.value[fname]
-        if (remoteFilenames.value.has(fname)) {
-          filesPayload[fname] = null
-          hasChanges = true
-        }
-      }
+        const filesPayload: Record<string, { content: string } | null> = {}
+        let hasChanges = false
 
-      if (removeLegacyFile && remoteFilenames.value.has(LEGACY_GIST_FILENAME)) {
-        filesPayload[LEGACY_GIST_FILENAME] = null
-        hasChanges = true
-      }
-
-      const manifest = buildManifestObject(allProfiles, activeProfileId)
-      const manifestContent = JSON.stringify(manifest, null, 2)
-
-      // Compare manifest ignoring volatile top-level updatedAt if no profile files changed
-      if (!hasChanges && lastSyncedHashes.value[MANIFEST_FILENAME]) {
-        try {
-          const prev = JSON.parse(lastSyncedHashes.value[MANIFEST_FILENAME]) as GistManifest
-          if (
-            JSON.stringify(prev.profiles) === JSON.stringify(manifest.profiles) &&
-            prev.activeProfileId === manifest.activeProfileId
-          ) {
-            return true
+        for (const [profileId, payload] of Object.entries(dirtySnapshot)) {
+          const fname = getProfileFilename(profileId)
+          const content = JSON.stringify(payload)
+          if (lastSyncedHashes.value[fname] !== content) {
+            filesPayload[fname] = { content }
+            hasChanges = true
           }
-        } catch {
-          // Proceed with update
         }
+
+        for (const deletedId of deletedSnapshot) {
+          const fname = getProfileFilename(deletedId)
+          delete lastSyncedHashes.value[fname]
+          if (remoteFilenames.value.has(fname)) {
+            filesPayload[fname] = null
+            hasChanges = true
+          }
+        }
+
+        if (removeLegacyFile && remoteFilenames.value.has(LEGACY_GIST_FILENAME)) {
+          filesPayload[LEGACY_GIST_FILENAME] = null
+          hasChanges = true
+        }
+
+        const manifest = buildManifestObject(profilesSnapshot, activeProfileId)
+        const manifestContent = JSON.stringify(manifest, null, 2)
+
+        if (!hasChanges && lastSyncedHashes.value[MANIFEST_FILENAME]) {
+          try {
+            const prev = JSON.parse(lastSyncedHashes.value[MANIFEST_FILENAME]) as GistManifest
+            if (
+              JSON.stringify(prev.profiles) === JSON.stringify(manifest.profiles) &&
+              prev.activeProfileId === manifest.activeProfileId
+            ) {
+              return true
+            }
+          } catch {
+            // Proceed with update
+          }
+        }
+
+        filesPayload[MANIFEST_FILENAME] = { content: manifestContent }
+
+        const response = await fetchGitHubWithAuth(`https://api.github.com/gists/${gistId.value}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ files: filesPayload }),
+        })
+
+        assertGitHubOk(response, 'push')
+
+        Object.entries(filesPayload).forEach(([fname, val]) => {
+          if (val === null) {
+            remoteFilenames.value.delete(fname)
+          } else if (typeof val.content === 'string') {
+            lastSyncedHashes.value[fname] = val.content
+            remoteFilenames.value.add(fname)
+          }
+        })
+        return true
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : String(error)
+        console.error('Gist Push Error:', msg)
+        syncError.value = msg
+        return false
+      } finally {
+        endSync()
       }
-
-      filesPayload[MANIFEST_FILENAME] = { content: manifestContent }
-
-      const response = await fetchGitHubWithAuth(`https://api.github.com/gists/${gistId.value}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ files: filesPayload }),
-      })
-
-      assertGitHubOk(response, 'push')
-
-      Object.entries(filesPayload).forEach(([fname, val]) => {
-        if (val === null) {
-          remoteFilenames.value.delete(fname)
-        } else if (typeof val.content === 'string') {
-          lastSyncedHashes.value[fname] = val.content
-          remoteFilenames.value.add(fname)
-        }
-      })
-      return true
-    } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : String(error)
-      console.error('Gist Push Error:', msg)
-      syncError.value = msg
-      return false
-    } finally {
-      isSyncing.value = false
     }
+
+    const next = pushQueue.then(run, run)
+    pushQueue = next.catch(() => {})
+    return next
   }
 
   function invalidateSyncCache() {
