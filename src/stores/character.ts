@@ -137,6 +137,7 @@ export const useCharacterStore = defineStore('characters', () => {
     const index = characters.value.findIndex((c) => c.id === characterId)
     if (index !== -1) {
       characters.value.splice(index, 1)
+      reapplyLinks()
     }
   }
 

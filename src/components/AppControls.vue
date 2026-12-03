@@ -200,6 +200,78 @@ const handleMassInsert = () => {
   }
 }
 
+const handleMassTransfer = async () => {
+  if (flaggedCount.value === 0) {
+    alerts.showError('You must flag characters first to transfer them.')
+    return
+  }
+
+  const otherProfiles = profileStore.profiles.filter((p) => p.id !== profileStore.activeProfileId)
+  let targetChoice = '__NEW__'
+
+  if (otherProfiles.length > 0) {
+    const options: Record<string, string> = {}
+    for (const p of otherProfiles) {
+      options[p.id] = `${p.name} (${p.characterCount})`
+    }
+    options.__NEW__ = '➕ Create New Profile...'
+
+    const picked = await alerts.promptChoice(
+      `Choose a destination profile for ${flaggedCount.value} selected character(s):`,
+      options,
+      'Transfer to Profile',
+    )
+    if (!picked) return
+    targetChoice = picked
+  }
+
+  let targetName = ''
+  if (targetChoice === '__NEW__') {
+    const newName = await alerts.promptAction(
+      'Enter a name for the new destination profile:',
+      'New Profile',
+    )
+    if (!newName || !newName.trim()) return
+    targetName = newName.trim()
+  } else {
+    targetName = otherProfiles.find((p) => p.id === targetChoice)?.name || 'Profile'
+  }
+
+  const mode = await alerts.promptChoice(
+    `How should ${flaggedCount.value} character(s) be transferred to "${targetName}"?`,
+    {
+      move: `Move (remove from "${activeProfileName.value}")`,
+      copy: `Copy (keep in "${activeProfileName.value}")`,
+    },
+    'Transfer Mode',
+  )
+  if (mode !== 'move' && mode !== 'copy') return
+
+  const result = await profileStore.transferFlaggedCharacters({
+    targetProfileId: targetChoice === '__NEW__' ? null : targetChoice,
+    newProfileName: targetChoice === '__NEW__' ? targetName : undefined,
+    mode,
+  })
+
+  if (!result) return
+
+  if (result.transferred === 0) {
+    alerts.showWarning(
+      `All ${result.skipped} selected character(s) already exist in "${result.targetName}".`,
+    )
+    return
+  }
+
+  const verb = mode === 'move' ? 'Moved' : 'Copied'
+  const skippedSuffix =
+    result.skipped > 0
+      ? ` (${result.skipped} duplicate(s) skipped${mode === 'move' ? ' & left selected' : ''})`
+      : ''
+  alerts.showSuccess(
+    `${verb} ${result.transferred} character(s) to "${result.targetName}"!${skippedSuffix}`,
+  )
+}
+
 const handleDeleteSelected = async () => {
   const confirmed = await alerts.confirmAction(
     'Are you sure you want to delete all selected characters? This cannot be undone.',
@@ -379,6 +451,9 @@ const toggleCloudSync = async () => {
           ⏪ Set to Auto-Rank
         </button>
         <button :disabled="flaggedCount === 0" @click="handleMassLink">🔗 Mass Follow-Me</button>
+        <button :disabled="flaggedCount === 0" @click="handleMassTransfer">
+          🗂️ Transfer to Profile...
+        </button>
         <hr class="dropdown-divider" />
         <button @click="characterStore.massFlagVisible()">👁️ Flag All Visible</button>
         <button :disabled="flaggedCount === 0" @click="characterStore.clearAllFlags()">

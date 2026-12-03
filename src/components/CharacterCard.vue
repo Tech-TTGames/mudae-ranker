@@ -62,6 +62,9 @@ const updateStringField = (
   if (storeChar) {
     storeChar[field] = target.value
   }
+  if (field === 'linkedTo') {
+    characterStore.reapplyLinks()
+  }
 }
 
 const updateSkipToggle = (event: Event) => {

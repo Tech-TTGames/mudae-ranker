@@ -298,6 +298,135 @@ export const useProfileStore = defineStore('profiles', () => {
     return true
   }
 
+  async function transferFlaggedCharacters(opts: {
+    targetProfileId: string | null
+    newProfileName?: string
+    mode: 'move' | 'copy'
+  }): Promise<{ transferred: number; skipped: number; targetName: string } | null> {
+    const flagged = characterStore.flaggedCharacters
+    if (flagged.length === 0) return null
+
+    const now = Date.now()
+    let targetId = opts.targetProfileId
+    let targetMeta: ProfileMeta | undefined
+    let targetPayload: AppSavePayload
+
+    // 1. Resolve existing target profile or prepare a new one (without switching activeProfileId)
+    if (targetId) {
+      targetMeta = allProfiles.value.find((p) => p.id === targetId && !p.deletedAt)
+      if (!targetMeta) return null
+
+      const existingSave = await getProfileSave(targetId)
+      targetPayload = existingSave ?? {
+        appState: { rankingInProgress: false, activeMode: AppMode.Edit },
+        characters: [],
+        tierConfig: JSON.parse(JSON.stringify(DEFAULT_TIER_CONFIG)),
+        metadata: { timestamp: now, deviceId: syncStore.deviceId },
+      }
+    } else {
+      targetId = crypto.randomUUID()
+      const cleanName = opts.newProfileName?.trim() || `Profile ${profiles.value.length + 1}`
+      targetPayload = {
+        appState: { rankingInProgress: false, activeMode: AppMode.Edit },
+        characters: [],
+        tierConfig: JSON.parse(JSON.stringify(DEFAULT_TIER_CONFIG)),
+        metadata: { timestamp: now, deviceId: syncStore.deviceId },
+      }
+      targetMeta = {
+        id: targetId,
+        name: cleanName,
+        characterCount: 0,
+        previewImages: [],
+        createdAt: now,
+        updatedAt: now,
+      }
+    }
+
+    // 2. Deduplicate using the exact originalName + series rules from mergeCharacter
+    const isDuplicateInTarget = (incoming: (typeof flagged)[number]) =>
+      targetPayload.characters.some(
+        (existing) =>
+          existing.originalName === incoming.originalName &&
+          (existing.series === incoming.series ||
+            existing.series === 'Unknown Series' ||
+            incoming.series === 'Unknown Series'),
+      )
+
+    const skippedChars: typeof flagged = []
+    let transferred = 0
+
+    for (const char of flagged) {
+      if (isDuplicateInTarget(char)) {
+        skippedChars.push(char)
+        continue
+      }
+
+      const cloned: AppSavePayload['characters'][number] = JSON.parse(
+        JSON.stringify(pickKeys(char, CHARACTER_KEYS)),
+      )
+      cloned.flag = false
+      if (opts.mode === 'copy') {
+        cloned.id = crypto.randomUUID()
+      }
+
+      targetPayload.characters.push(cloned)
+      transferred++
+    }
+
+    const skipped = skippedChars.length
+
+    // If every selected character already existed in the target profile, leave flags intact
+    if (transferred === 0 && opts.targetProfileId) {
+      return { transferred: 0, skipped, targetName: targetMeta.name }
+    }
+
+    // 3. Sort target roster so extractPreviewImages() reflects the true top 3
+    targetPayload.characters.sort((a, b) => {
+      const diff = b.mu - a.mu
+      return Math.abs(diff) < 1e-12 ? a.originalName.localeCompare(b.originalName) : diff
+    })
+
+    targetPayload.metadata = { timestamp: now, deviceId: syncStore.deviceId }
+    const updatedTargetMeta: ProfileMeta = {
+      ...targetMeta,
+      characterCount: targetPayload.characters.length,
+      previewImages: extractPreviewImages(targetPayload),
+      updatedAt: now,
+    }
+
+    const existingIdx = allProfiles.value.findIndex((p) => p.id === targetId)
+    if (existingIdx !== -1) {
+      allProfiles.value[existingIdx] = updatedTargetMeta
+    } else {
+      allProfiles.value.push(updatedTargetMeta)
+    }
+    await saveProfileRecord(updatedTargetMeta, targetPayload)
+
+    // 4. Update source profile: delete moved chars, then re-flag any skipped leftovers
+    let activePayload: AppSavePayload | null = null
+    if (opts.mode === 'move') {
+      for (const c of skippedChars) c.flag = false
+      if (transferred > 0) {
+        characterStore.massDeleteFlagged()
+      }
+      for (const c of skippedChars) c.flag = true
+      activePayload = await persistActiveProfile(now)
+    } else {
+      characterStore.clearAllFlags()
+    }
+
+    // 5. Push both updated profiles to GitHub Gist in one batch if Cloud Sync is connected
+    if (syncStore.githubToken && syncStore.gistId) {
+      const savesToPush: Record<string, AppSavePayload> = { [targetId]: targetPayload }
+      if (activePayload && activeProfileId.value) {
+        savesToPush[activeProfileId.value] = activePayload
+      }
+      void syncStore.pushFilesToGist(allProfiles.value, activeProfileId.value, savesToPush)
+    }
+
+    return { transferred, skipped, targetName: updatedTargetMeta.name }
+  }
+
   // --- Workspace Export / Import ---
   async function exportWorkspace(): Promise<WorkspaceBackupPayload> {
     await persistActiveProfile()
@@ -522,6 +651,7 @@ export const useProfileStore = defineStore('profiles', () => {
     duplicateProfile,
     renameProfile,
     deleteProfile,
+    transferFlaggedCharacters,
     exportWorkspace,
     importWorkspace,
     reconcileCloudWorkspace,
