@@ -99,7 +99,14 @@ export function parseImportData(
   initialText = initialText.replace(/<(https?:\/\/[^>]+)>/gi, '$1')
 
   // Line-by-line parse (avoids splitting on literal '$' in names/notes/series)
-  const SERIES_HEADER_RE = /^(.+?)(?:\s+-\s+|\s+)\d+\/\d+\s*$/
+  // Supports all Mudae $numberseparator modes (1..7 + locale defaults):
+  // none (1000000), comma (1,000,000), dot (1.000.000), space (U+0020),
+  // narrow no-break space (U+202F), no-break/thin spaces, and apostrophes.
+  const MUDAE_NUM = String.raw`(?:\d{1,3}(?:[.,'\u2019 \u00a0\u2009\u202f]\d{3})+|\d+)`
+  const SERIES_DASH_HEADER_RE = new RegExp(String.raw`^(.+)\s+-\s+${MUDAE_NUM}/${MUDAE_NUM}$`)
+  const SERIES_SPACE_HEADER_RE = new RegExp(
+    String.raw`^(.+?)(?:\t|\s{2,})${MUDAE_NUM}/${MUDAE_NUM}$`,
+  )
   let currentSeries = 'Unknown Series'
   const parsedEntries: Array<{ seriesName: string; rawLine: string }> = []
 
@@ -109,7 +116,7 @@ export function parseImportData(
 
     const isCharacterLine = line.includes(' - https:') || line.includes(' | ')
     if (!isCharacterLine) {
-      const headerMatch = line.match(SERIES_HEADER_RE)
+      const headerMatch = line.match(SERIES_DASH_HEADER_RE) ?? line.match(SERIES_SPACE_HEADER_RE)
       if (headerMatch?.[1]) {
         currentSeries = headerMatch[1].trim()
         continue
