@@ -1,40 +1,82 @@
 import { rating } from 'openskill'
-import type { Character } from '@/types/character'
-import type { AppSavePayload, TierConfig } from '@/types/app'
+import { CHARACTER_KEYS, type Character } from '@/types/character'
+import type { AppSavePayload, TierConfig, WorkspaceBackupPayload } from '@/types/app'
 import { AppMode } from '@/types/app'
+import { stripBrackets } from './mudae'
 
 /**
  * Strips out unapproved properties (like legacy keys or derived objects)
  * by returning a new object strictly matching the provided keys.
  */
 export function pickKeys<T, K extends keyof T>(obj: T, keys: readonly K[]): Pick<T, K> {
-  const result = {} as Pick<T, K>;
+  const result = {} as Pick<T, K>
 
   keys.forEach((key) => {
     if (obj[key] !== undefined) {
-      result[key] = obj[key];
+      result[key] = obj[key]
     }
-  });
+  })
 
-  return result;
+  return result
+}
+
+export function isWorkspaceBackup(data: unknown): data is WorkspaceBackupPayload {
+  if (typeof data !== 'object' || data === null) return false
+  const candidate = data as Partial<WorkspaceBackupPayload>
+
+  if (
+    candidate.type !== 'mudae-ranker-workspace' ||
+    !Array.isArray(candidate.profiles) ||
+    typeof candidate.saves !== 'object' ||
+    candidate.saves === null ||
+    Array.isArray(candidate.saves)
+  ) {
+    return false
+  }
+
+  return candidate.profiles.every(
+    (meta) =>
+      typeof meta === 'object' &&
+      meta !== null &&
+      typeof meta.id === 'string' &&
+      meta.id.trim() !== '' &&
+      typeof meta.name === 'string' &&
+      typeof meta.characterCount === 'number' &&
+      Array.isArray(meta.previewImages) &&
+      typeof meta.createdAt === 'number' &&
+      typeof meta.updatedAt === 'number',
+  )
+}
+
+export function isFullProfileBackup(data: unknown): data is Partial<AppSavePayload> {
+  return (
+    typeof data === 'object' &&
+    data !== null &&
+    !Array.isArray(data) &&
+    !isWorkspaceBackup(data) &&
+    Array.isArray((data as Partial<AppSavePayload>).characters) &&
+    ('tierConfig' in data || 'appState' in data)
+  )
 }
 
 /**
  * PARSE & IMPORT
- * Parses JSON into an AppSavePayload or Character[], or cleans raw Mudae Discord text into Characters.
+ * Parses JSON into a WorkspaceBackupPayload, AppSavePayload, or Character[],
+ * or cleans raw Mudae Discord text into Characters.
  */
 export function parseImportData(
   rawData: string,
   isMerge = false,
-): Partial<AppSavePayload> | Character[] {
+): WorkspaceBackupPayload | Partial<AppSavePayload> | Character[] {
   // 1. Attempt JSON Parse First
   try {
     const parsed = JSON.parse(rawData)
 
-    // Handle legacy/simplified array imports or full AppSavePayload
-    if (Array.isArray(parsed)) {
+    if (isWorkspaceBackup(parsed)) {
+      return parsed
+    } else if (Array.isArray(parsed)) {
       return parsed as Character[]
-    } else if (parsed.characters) {
+    } else if (parsed && Array.isArray(parsed.characters)) {
       return parsed as Partial<AppSavePayload>
     }
   } catch {
@@ -42,109 +84,114 @@ export function parseImportData(
   }
 
   // 2. Mudae Discord Text Cleanup
-  let initialText = rawData.replace(/\n\n+/g, '\n').replace(/\u200b/g, '')
+  let initialText = rawData
+    .replace(/\r\n?/g, '\n')
+    .replace(/\n\n+/g, '\n')
+    .replace(/\u200b/g, '')
   initialText = initialText.replace(
-    /\[([1-9]|1[12]):([0-5][0-9]) [AP]M] BOTMuda(e|maid)( \d+)?: /gi,
+    /\[([1-9]|1[0-2]):([0-5][0-9]) [AP]M] BOTMuda(e|maid)( \d+)?: /gi,
     '',
   )
   initialText = initialText.replace(
-    /Muda(e|maid \d+)BOTToday at ([1-9]|1[12]):([0-5][0-9]) [AP]M/gi,
+    /Muda(e|maid \d+)BOTToday at ([1-9]|1[0-2]):([0-5][0-9]) [AP]M/gi,
     '',
   )
   initialText = initialText.replace(/<(https?:\/\/[^>]+)>/gi, '$1')
 
-  const hasSeriesHeaders = /(.*) (- | +)\d+\/\d+/.test(initialText)
-  if (!hasSeriesHeaders) initialText = 'Unknown Series - 1/1\n' + initialText
+  // Line-by-line parse (avoids splitting on literal '$' in names/notes/series)
+  const SERIES_HEADER_RE = /^(.+?)(?:\s+-\s+|\s+)\d+\/\d+\s*$/
+  let currentSeries = 'Unknown Series'
+  const parsedEntries: Array<{ seriesName: string; rawLine: string }> = []
 
-  initialText = initialText.replace(/(.*) (- | +)\d+\/\d+/g, '$$$1')
-  const seriesArray = initialText.split('$').slice(1)
+  for (const rawLine of initialText.split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+
+    const isCharacterLine = line.includes(' - https:') || line.includes(' | ')
+    if (!isCharacterLine) {
+      const headerMatch = line.match(SERIES_HEADER_RE)
+      if (headerMatch?.[1]) {
+        currentSeries = headerMatch[1].trim()
+        continue
+      }
+    }
+
+    parsedEntries.push({ seriesName: currentSeries, rawLine: line })
+  }
 
   // Order Preservation Tracking
   const shouldSeedRanks = !isMerge
-  const rawLines = initialText
-    .split('\n')
-    .filter((line) => line.trim() !== '' && !line.startsWith('$'))
-  const totalCharactersToImport = rawLines.length
-  let globalImportIndex = 0
-
+  const totalCharactersToImport = parsedEntries.length
   const extractedCharacters: Character[] = []
 
-  seriesArray.forEach((seriesChunk) => {
-    const seriesData = seriesChunk.trim().split('\n')
-    const seriesName = seriesData.shift()?.trim() ?? 'Unknown Series'
+  parsedEntries.forEach(({ seriesName, rawLine: cString }, globalImportIndex) => {
+    const imageURLIndex = cString.lastIndexOf(' - https:')
+    let characterImage = ''
+    let nameAndNotePart = cString
 
-    seriesData.forEach((characterString) => {
-      const cString = characterString.trim()
-      if (!cString) return
+    if (imageURLIndex > 0) {
+      characterImage = cString.substring(imageURLIndex + 3).trim()
+      nameAndNotePart = cString.substring(0, imageURLIndex).trim()
+    }
 
-      const imageURLIndex = cString.lastIndexOf(' - https:')
-      let characterImage = ''
-      let nameAndNotePart = cString
+    let noteText = ''
+    const firstPipeIndex = nameAndNotePart.indexOf(' | ')
+    if (firstPipeIndex !== -1) {
+      noteText = nameAndNotePart.substring(firstPipeIndex + 3).trim()
+      nameAndNotePart = nameAndNotePart.substring(0, firstPipeIndex).trim()
+    }
 
-      if (imageURLIndex > 0) {
-        characterImage = cString.substring(imageURLIndex + 3).trim()
-        nameAndNotePart = cString.substring(0, imageURLIndex).trim()
-      }
+    const originalName = nameAndNotePart
+    const characterName = stripBrackets(originalName) || originalName
 
-      let noteText = ''
-      const firstPipeIndex = nameAndNotePart.indexOf(' | ')
-      if (firstPipeIndex !== -1) {
-        noteText = nameAndNotePart.substring(firstPipeIndex + 3).trim()
-        nameAndNotePart = nameAndNotePart.substring(0, firstPipeIndex).trim()
-      }
+    const MAX_SPREAD = 10.0
+    const normalizedPosition =
+      totalCharactersToImport > 1
+        ? ((totalCharactersToImport - 1 - globalImportIndex) / (totalCharactersToImport - 1)) * 2 -
+          1
+        : 0
 
-      const originalName = nameAndNotePart
-      const characterName = originalName.replace(/(?: \([A-Z]+\))?/gi, '').trim()
+    const rankOffset = shouldSeedRanks ? normalizedPosition * MAX_SPREAD : 0
+    const startingMu = 25.0 + rankOffset
+    const startingSigma = shouldSeedRanks ? 2.0 : 8.333
+    const defaultRating = rating({ mu: startingMu, sigma: startingSigma })
 
-      // Calculate OpenSkill seed values to preserve list sequence
-      // Use a zero-sum centered distribution to map the manual list into a safe probability space.
-      const MAX_SPREAD = 10.0; // Determines the max deviation from 25.0 (e.g., boundaries of 15.0 and 35.0)
-
-      // Calculate a normalized position between -1.0 (bottom of list) and 1.0 (top of list)
-      const normalizedPosition = totalCharactersToImport > 1
-          ? ((totalCharactersToImport - 1 - globalImportIndex) / (totalCharactersToImport - 1)) * 2 - 1
-          : 0;
-
-      // The offset is now perfectly balanced. Half the characters gain mu, half lose mu.
-      // The global average remains exactly 25.0, respecting the Bayesian prior.
-      const rankOffset = shouldSeedRanks ? (normalizedPosition * MAX_SPREAD) : 0;
-      const startingMu = 25.0 + rankOffset;
-
-      // Assign a tighter uncertainty to manually seeded lists since the user already established confidence
-      const startingSigma = shouldSeedRanks ? 2.0 : 8.333;
-
-      globalImportIndex++
-
-      const defaultRating = rating({ mu: startingMu, sigma: startingSigma })
-
-      extractedCharacters.push({
-        id: crypto.randomUUID(),
-        name: characterName,
-        originalName: originalName,
-        minimizedName: characterName.toLowerCase().replace(/[^a-z0-9]/g, ''),
-        series: seriesName,
-        imageUrl: characterImage,
-        note: noteText,
-        skip: false,
-        flag: false,
-        linkedTo: '',
-        totalMatches: 0,
-        endlessMatches: 0,
-        placementMatchesLeft: 5,
-        mu: startingMu,
-        sigma: startingSigma,
-        osRating: defaultRating,
-      })
+    extractedCharacters.push({
+      id: crypto.randomUUID(),
+      name: characterName,
+      originalName: originalName,
+      minimizedName: originalName.toLowerCase().replace(/[^a-z0-9]/g, ''),
+      series: seriesName,
+      imageUrl: characterImage,
+      note: noteText,
+      skip: false,
+      flag: false,
+      linkedTo: '',
+      totalMatches: 0,
+      endlessMatches: 0,
+      placementMatchesLeft: 5,
+      mu: startingMu,
+      sigma: startingSigma,
+      osRating: defaultRating,
     })
   })
 
   return extractedCharacters
 }
 
+export function slugifyFilename(name: string): string {
+  return (
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'profile'
+  )
+}
+
 /**
  * Helper to trigger a browser file download for any JSON blob.
  */
-function downloadJsonFile(data: unknown, filename: string) {
+export function downloadJsonFile(data: unknown, filename: string) {
   const dataStr = JSON.stringify(data, null, 2)
   const blob = new Blob([dataStr], { type: 'application/json' })
   const url = URL.createObjectURL(blob)
@@ -156,23 +203,24 @@ function downloadJsonFile(data: unknown, filename: string) {
   a.click()
 
   document.body.removeChild(a)
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 /**
- * SIMPLIFIED EXPORT
- * Serializes only the character array to a JSON file.
+ * TIER 1: SIMPLIFIED CHARACTERS EXPORT
+ * Serializes a sanitized Character[] array only.
  */
 export function exportCharactersToJson(
   characters: Character[],
   filename = 'mudae-characters.json',
 ) {
-  downloadJsonFile(characters, filename)
+  const sanitized = characters.map((c) => pickKeys(c, CHARACTER_KEYS))
+  downloadJsonFile(sanitized, filename)
 }
 
 /**
- * FULL EXPORT
- * Serializes the full application save payload (state, characters, tiers, metadata).
+ * TIER 2: FULL PROFILE EXPORT
+ * Serializes the full active profile save payload (appState, sanitized characters, tierConfig, metadata).
  */
 export function exportFullAppStateToJson(
   characters: Character[],
@@ -180,14 +228,18 @@ export function exportFullAppStateToJson(
   rankingInProgress: boolean,
   tierConfig: TierConfig[],
   deviceId: string,
-  filename = 'mudae-rank-export.json',
+  filename = 'mudae-profile-export.json',
+  lastRankMode: AppMode | null = null,
+  maxSwissRounds?: number,
 ) {
   const exportData: AppSavePayload = {
     appState: {
       rankingInProgress,
       activeMode,
+      lastRankMode,
+      maxSwissRounds,
     },
-    characters,
+    characters: characters.map((c) => pickKeys(c, CHARACTER_KEYS)),
     tierConfig,
     metadata: {
       timestamp: Date.now(),
@@ -196,6 +248,17 @@ export function exportFullAppStateToJson(
   }
 
   downloadJsonFile(exportData, filename)
+}
+
+/**
+ * TIER 3: FULL WORKSPACE EXPORT
+ * Serializes every profile and save in IndexedDB into a single master backup JSON.
+ */
+export function exportWorkspaceToJson(
+  workspace: WorkspaceBackupPayload,
+  filename = 'mudae-workspace-backup.json',
+) {
+  downloadJsonFile(workspace, filename)
 }
 
 /**
@@ -213,7 +276,13 @@ export function generateExportSortCommand(targetList: Character[], hasFlagged: b
   }
 
   // Ensure they are strictly sorted by rating
-  const sortedList = [...targetList].sort((a, b) => b.mu - a.mu)
+  const sortedList = [...targetList].sort((a, b) => {
+    const diff = b.mu - a.mu
+    if (Math.abs(diff) < 1e-12) {
+      return a.originalName.localeCompare(b.originalName)
+    }
+    return diff
+  })
 
   let output = ''
 
@@ -281,7 +350,7 @@ export function generateExportNotesCommand(targetList: Character[]): string {
 
     for (const name of names) {
       const nameLen = name.length + (currentNames.length > 0 ? 1 : 0)
-      if (currentLength + nameLen > MAX_DISCORD_LENGTH) {
+      if (currentNames.length > 0 && currentLength + nameLen > MAX_DISCORD_LENGTH) {
         output += `$note ${currentNames.join('$')}$${noteText}\n\n`
         currentNames = [name]
         currentLength = `$note $${noteText}`.length + name.length

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, onUnmounted } from 'vue'
+import { ref, watch } from 'vue'
 import type { Character } from '@/types/character'
 import { useCharacterStore } from '@/stores/character'
 import { useRankStore } from '@/stores/rank'
@@ -10,23 +10,34 @@ const props = withDefaults(
     character: Character
     readonly?: boolean
     index?: number
+    isExpanded?: boolean
   }>(),
   {
     readonly: false,
     index: 0,
+    isExpanded: false,
   },
 )
 
 const emit = defineEmits<{
-  (e: 'open-adjacent', targetIndex: number): void
+  (e: 'open'): void
+  (e: 'close'): void
 }>()
 
 const characterStore = useCharacterStore()
 const rankStore = useRankStore()
 const { confirmAction } = useAlerts()
 
-const isExpanded = ref(false)
 const showAdvancedEdit = ref(false)
+
+watch(
+  () => props.isExpanded,
+  (expanded) => {
+    if (!expanded) {
+      showAdvancedEdit.value = false
+    }
+  },
+)
 
 const openCard = () => {
   if (characterStore.isFlagMode) {
@@ -34,37 +45,18 @@ const openCard = () => {
     return
   }
   if (props.readonly) return
-  isExpanded.value = true
+  emit('open')
 }
 
 const closeCard = () => {
-  isExpanded.value = false
   showAdvancedEdit.value = false
+  emit('close')
 }
 
-defineExpose({ openCard, closeCard, characterId: props.character.id })
-
-const handleKeydown = (e: KeyboardEvent) => {
-  if (e.key === 'ArrowRight') {
-    emit('open-adjacent', props.index + 1)
-  } else if (e.key === 'ArrowLeft') {
-    emit('open-adjacent', props.index - 1)
-  } else if (e.key === 'Escape') {
-    closeCard()
-  }
+const nameFix = () => {
+  characterStore.openFixMerge(props.character.id)
+  closeCard()
 }
-
-watch(isExpanded, (newVal) => {
-  if (newVal) {
-    window.addEventListener('keydown', handleKeydown)
-  } else {
-    window.removeEventListener('keydown', handleKeydown)
-  }
-})
-
-onUnmounted(() => {
-  window.removeEventListener('keydown', handleKeydown)
-})
 
 const updateStringField = (
   event: Event,
@@ -74,6 +66,9 @@ const updateStringField = (
   const storeChar = characterStore.characters.find((c) => c.id === props.character.id)
   if (storeChar) {
     storeChar[field] = target.value
+  }
+  if (field === 'linkedTo') {
+    characterStore.reapplyLinks()
   }
 }
 
@@ -87,11 +82,6 @@ const toggleFlag = () => {
   if (storeChar) {
     storeChar.flag = !storeChar.flag
   }
-}
-
-const handleMergeRight = () => {
-  characterStore.absorbAdjacent(props.character.id, 1)
-  closeCard()
 }
 
 const handleInsert = () => {
@@ -129,6 +119,7 @@ const handleDelete = async () => {
         :src="character.imageUrl"
         :alt="character.name"
         draggable="false"
+        decoding="async"
         :loading="index < 75 ? 'eager' : 'lazy'"
         :fetchpriority="index === 0 ? 'high' : 'auto'"
         @dragstart.prevent
@@ -141,137 +132,113 @@ const handleDelete = async () => {
       {{ character.note }}
     </div>
 
-    <!-- Teleport nested inside root element -->
-    <Teleport to="body">
-      <Transition name="fade">
-        <div v-if="isExpanded" class="expanded-backdrop" @click.stop="closeCard">
-          <button class="nav-btn prev-btn" @click.stop="emit('open-adjacent', index - 1)">
-            &#10094;
-          </button>
-          <div class="expanded-card" @click.stop>
-            <button class="btn-close" @click="closeCard">✖</button>
+    <Teleport v-if="isExpanded" to="#expanded-card-slot">
+      <div class="expanded-card" @click.stop>
+        <button class="btn-close" @click="closeCard">✕</button>
 
-            <div class="expanded-visual">
-              <img
-                :src="character.imageUrl"
-                :alt="character.name"
-                draggable="false"
-                loading="lazy"
-                @dragstart.prevent
-              />
-              <div class="info-overlay">
-                <span class="name">{{ character.name }}</span>
-                <span class="series">{{ character.series }}</span>
-              </div>
-            </div>
-
-            <div class="expanded-panel">
-              <div class="input-group">
-                <input
-                  type="text"
-                  class="card-text-input"
-                  :value="character.note"
-                  @change="(e) => updateStringField(e, 'note')"
-                  placeholder="Add a custom note..."
-                />
-              </div>
-
-              <div class="input-group checkbox-group">
-                <label class="checkbox-label">
-                  <input
-                    type="checkbox"
-                    class="custom-checkbox"
-                    :checked="character.skip"
-                    @change="(e) => updateSkipToggle(e)"
-                  />
-                  <span class="custom-checkbox-box"></span>
-                  Manual Rank / Follow-Me
-                </label>
-              </div>
-
-              <!-- UPDATED: Hidden when not skipped -->
-              <div v-if="character.skip" class="input-group" style="margin-bottom: 8px">
-                <label class="small-label">Follow-Me Link:</label>
-                <input
-                  type="text"
-                  class="card-text-input"
-                  :value="character.linkedTo"
-                  @change="(e) => updateStringField(e, 'linkedTo')"
-                  placeholder="Exact character name..."
-                />
-              </div>
-
-              <div class="action-grid">
-                <button
-                  class="btn-action"
-                  :class="{ 'is-flagged': character.flag }"
-                  @click="toggleFlag"
-                >
-                  {{ character.flag ? '🚩 Flagged' : '🏳️ Flag' }}
-                </button>
-                <button class="btn-action btn-insert" @click="handleInsert">⚡ Insert</button>
-              </div>
-
-              <button
-                class="btn-action btn-edit-toggle"
-                @click="showAdvancedEdit = !showAdvancedEdit"
-              >
-                {{ showAdvancedEdit ? '▴ Hide Edit Details' : '▾ Edit Details' }}
-              </button>
-
-              <div v-if="showAdvancedEdit" class="advanced-edit-fields">
-                <div class="input-group">
-                  <label class="small-label">Name:</label>
-                  <input
-                    type="text"
-                    class="card-text-input"
-                    :value="character.name"
-                    @change="(e) => updateStringField(e, 'name')"
-                  />
-                </div>
-                <div class="input-group">
-                  <label class="small-label">Series:</label>
-                  <input
-                    type="text"
-                    class="card-text-input"
-                    :value="character.series"
-                    @change="(e) => updateStringField(e, 'series')"
-                  />
-                </div>
-                <div class="input-group">
-                  <label class="small-label">Image URL:</label>
-                  <input
-                    type="text"
-                    class="card-text-input"
-                    :value="character.imageUrl"
-                    @change="(e) => updateStringField(e, 'imageUrl')"
-                  />
-                </div>
-                <button
-                  class="btn-action btn-merge"
-                  @click="handleMergeRight"
-                  :disabled="
-                    characterStore.characters.indexOf(character) ===
-                    characterStore.characters.length - 1
-                  "
-                >
-                  ➡️ Merge Right
-                </button>
-              </div>
-
-              <div class="danger-zone">
-                <span class="os-stats">
-                  &mu;: {{ character.mu.toFixed(2) }} | &sigma;: {{ character.sigma.toFixed(2) }}
-                </span>
-                <button class="btn-action text-danger" @click="handleDelete">🗑️ Delete</button>
-              </div>
-            </div>
+        <div class="expanded-visual">
+          <img
+            :src="character.imageUrl"
+            :alt="character.name"
+            draggable="false"
+            loading="lazy"
+            @dragstart.prevent
+          />
+          <div class="info-overlay">
+            <span class="name">{{ character.name }}</span>
+            <span class="series">{{ character.series }}</span>
           </div>
-          <button class="nav-btn next-btn" @click.stop="emit('open-adjacent', index + 1)">
-            &#10095;
-          </button>
         </div>
-      </Transition>
+
+        <div class="expanded-panel">
+          <div class="input-group">
+            <input
+              type="text"
+              class="card-text-input"
+              :value="character.note"
+              @change="(e) => updateStringField(e, 'note')"
+              placeholder="Add a custom note..."
+            />
+          </div>
+
+          <div class="input-group checkbox-group">
+            <label class="checkbox-label">
+              <input
+                type="checkbox"
+                class="custom-checkbox"
+                :checked="character.skip"
+                @change="(e) => updateSkipToggle(e)"
+              />
+              <span class="custom-checkbox-box"></span>
+              Manual Rank / Follow-Me
+            </label>
+          </div>
+
+          <div v-if="character.skip" class="input-group" style="margin-bottom: 8px">
+            <label class="small-label">Follow-Me Link:</label>
+            <input
+              type="text"
+              class="card-text-input"
+              :value="character.linkedTo"
+              @change="(e) => updateStringField(e, 'linkedTo')"
+              placeholder="Exact character name..."
+            />
+          </div>
+
+          <div class="action-grid">
+            <button
+              class="btn-action"
+              :class="{ 'is-flagged': character.flag }"
+              @click="toggleFlag"
+            >
+              {{ character.flag ? '🚩 Flagged' : '🏳️ Flag' }}
+            </button>
+            <button class="btn-action btn-insert" @click="handleInsert">⚡ Insert</button>
+          </div>
+
+          <button class="btn-action btn-edit-toggle" @click="showAdvancedEdit = !showAdvancedEdit">
+            {{ showAdvancedEdit ? '▴ Hide Edit Details' : '▾ Edit Details' }}
+          </button>
+
+          <div v-if="showAdvancedEdit" class="advanced-edit-fields">
+            <div class="input-group">
+              <label class="small-label">Name:</label>
+              <input
+                type="text"
+                class="card-text-input"
+                :value="character.name"
+                @change="(e) => updateStringField(e, 'name')"
+              />
+            </div>
+            <div class="input-group">
+              <label class="small-label">Series:</label>
+              <input
+                type="text"
+                class="card-text-input"
+                :value="character.series"
+                @change="(e) => updateStringField(e, 'series')"
+              />
+            </div>
+            <div class="input-group">
+              <label class="small-label">Image URL:</label>
+              <input
+                type="text"
+                class="card-text-input"
+                :value="character.imageUrl"
+                @change="(e) => updateStringField(e, 'imageUrl')"
+              />
+            </div>
+            <button class="btn-action btn-fix" @click="nameFix()">🔧 Fix Name / Merge</button>
+          </div>
+
+          <div class="danger-zone">
+            <span class="os-stats">
+              &mu;: {{ character.mu.toFixed(2) }} | &sigma;: {{ character.sigma.toFixed(2) }}
+            </span>
+            <button class="btn-action text-danger" @click="handleDelete">🗑️ Delete</button>
+          </div>
+        </div>
+      </div>
     </Teleport>
   </div>
 </template>
@@ -293,12 +260,12 @@ const handleDelete = async () => {
   overflow: hidden;
   box-sizing: border-box;
   touch-action: none;
-  will-change: transform, box-shadow;
   content-visibility: auto;
   contain-intrinsic-size: 111px 171px;
 }
 
 .character-card-thumb:hover {
+  will-change: transform, box-shadow;
   transform: translateY(-3px);
   box-shadow: 0 8px 16px rgba(0, 0, 0, 0.4);
 }
@@ -314,7 +281,7 @@ const handleDelete = async () => {
 
 .character-card-thumb.is-linked {
   opacity: 0.85;
-  border-color: #5865f2; /* Subtle blurple border */
+  border-color: #5865f2;
 }
 
 .character-card-thumb.is-flagged-card {
@@ -335,7 +302,6 @@ const handleDelete = async () => {
   object-fit: cover;
   pointer-events: none;
   -webkit-user-drag: none;
-  user-drag: none;
   user-select: none;
   display: block;
 }
@@ -351,6 +317,7 @@ const handleDelete = async () => {
   text-align: center;
   border-top: 1px solid rgba(255, 255, 255, 0.1);
 }
+
 .thumb-name {
   font-size: 0.77rem;
   color: #fff;
@@ -361,6 +328,7 @@ const handleDelete = async () => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
 .name {
   font-size: 1rem;
   color: #fff;
@@ -370,6 +338,7 @@ const handleDelete = async () => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
 .series {
   font-size: 0.75rem;
   color: #949ba4;
@@ -397,20 +366,6 @@ const handleDelete = async () => {
   text-overflow: ellipsis;
 }
 
-.expanded-backdrop {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background-color: rgba(0, 0, 0, 0.7);
-  backdrop-filter: blur(4px);
-  z-index: 9999;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
 .expanded-card {
   position: relative;
   width: 260px;
@@ -432,15 +387,24 @@ const handleDelete = async () => {
   border-radius: 50%;
   width: 30px;
   height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 0;
   cursor: pointer;
   z-index: 10;
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.5);
-  transition: transform 0.1s;
+  transition:
+    transform 0.1s,
+    background-color 0.15s;
 }
 
 .btn-close:hover {
   transform: scale(1.1);
+  background: #a1282a;
 }
 
 .expanded-visual {
@@ -448,8 +412,8 @@ const handleDelete = async () => {
   width: 100%;
   aspect-ratio: 225 / 350;
   background: #1e1f22;
-  border-radius: 8px 8px 0 0; /* ADDED */
-  overflow: hidden; /* ADDED */
+  border-radius: 8px 8px 0 0;
+  overflow: hidden;
 }
 
 .expanded-visual img {
@@ -466,26 +430,19 @@ const handleDelete = async () => {
   gap: 8px;
 }
 
-.fade-enter-active,
-.fade-leave-active {
-  transition: opacity 0.2s ease;
-}
-.fade-enter-from,
-.fade-leave-to {
-  opacity: 0;
-}
-
 .input-group {
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
+
 .small-label {
   font-size: 0.7rem;
   color: #949ba4;
   text-transform: uppercase;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.05em;
 }
+
 .card-text-input {
   width: 100%;
   box-sizing: border-box;
@@ -497,6 +454,7 @@ const handleDelete = async () => {
   font-size: 0.8rem;
   outline: none;
 }
+
 .card-text-input:focus {
   border-color: #5865f2;
 }
@@ -505,6 +463,7 @@ const handleDelete = async () => {
   display: flex;
   gap: 6px;
 }
+
 .btn-action {
   flex: 1;
   background-color: #4e5058;
@@ -517,26 +476,32 @@ const handleDelete = async () => {
   transition: all 0.2s;
   font-weight: 500;
 }
+
 .btn-action:hover {
   background-color: #6d6f78;
 }
+
 .btn-action.is-flagged {
   background-color: #ffd700;
   color: #000;
 }
+
 .btn-insert {
   background-color: #5865f2;
   color: white;
 }
+
 .btn-insert:hover {
   background-color: #4752c4;
 }
-.btn-merge {
+
+.btn-fix {
   background-color: #6a1b9a;
   color: white;
   width: 100%;
 }
-.btn-merge:hover {
+
+.btn-fix:hover {
   background-color: #8e24aa;
 }
 
@@ -545,6 +510,7 @@ const handleDelete = async () => {
   border: 1px solid #4e5058;
   margin-top: 4px;
 }
+
 .btn-edit-toggle:hover {
   background-color: #383a40;
 }
@@ -561,28 +527,22 @@ const handleDelete = async () => {
 
 .danger-zone {
   display: flex;
-  justify-content: flex-end;
+  justify-content: space-between;
+  align-items: center;
   margin-top: 2px;
   border-top: 1px solid #4e5058;
   padding-top: 8px;
 }
+
 .text-danger {
   background-color: transparent;
   color: #da373c;
   flex: none;
   padding: 4px 8px;
 }
+
 .text-danger:hover {
   background-color: rgba(218, 55, 60, 0.1);
-}
-
-.danger-zone {
-  display: flex;
-  justify-content: space-between; /* Space out the stats and the button */
-  align-items: center;
-  margin-top: 2px;
-  border-top: 1px solid #4e5058;
-  padding-top: 8px;
 }
 
 .os-stats {
@@ -606,7 +566,7 @@ const handleDelete = async () => {
 }
 
 .custom-checkbox {
-  display: none; /* Hide the ugly native checkbox */
+  display: none;
 }
 
 .custom-checkbox-box {
@@ -638,21 +598,5 @@ const handleDelete = async () => {
   border: solid white;
   border-width: 0 2px 2px 0;
   transform: rotate(45deg);
-}
-
-.nav-btn {
-  background: rgba(0, 0, 0, 0.5);
-  color: white;
-  border: none;
-  font-size: 2rem;
-  padding: 1rem;
-  cursor: pointer;
-  border-radius: 8px;
-  transition: background 0.2s ease;
-  margin: 0 1.5rem;
-}
-
-.nav-btn:hover {
-  background: rgba(0, 0, 0, 0.8);
 }
 </style>

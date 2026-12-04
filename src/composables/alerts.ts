@@ -26,21 +26,21 @@ export function useAlerts() {
   })
 
   const showSuccess = (message: string) => {
-    Toast.fire({
+    void Toast.fire({
       icon: 'success',
       title: message,
     })
   }
 
   const showError = (message: string) => {
-    Toast.fire({
+    void Toast.fire({
       icon: 'error',
       title: message,
     })
   }
 
   const showWarning = (message: string) => {
-    Toast.fire({
+    void Toast.fire({
       icon: 'warning',
       title: message,
     })

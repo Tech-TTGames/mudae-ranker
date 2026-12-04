@@ -3,26 +3,55 @@ import { ref, computed } from 'vue'
 import { useCharacterStore } from '@/stores/character'
 import { useRankStore } from '@/stores/rank'
 import { useSyncStore } from '@/stores/sync'
+import { useProfileStore } from '@/stores/profile'
 import { useAlerts } from '@/composables/alerts'
 import {
   generateExportNotesCommand,
   generateExportSortCommand,
   exportCharactersToJson,
-} from '@/utils/io.ts'
+  exportFullAppStateToJson,
+  exportWorkspaceToJson,
+  isWorkspaceBackup,
+  isFullProfileBackup,
+  slugifyFilename,
+} from '@/utils/io'
+import { AppMode } from '@/types/app'
 import TierConfigModal from './TierConfigModal.vue'
+import ProfileManagerModal from './ProfileManagerModal.vue'
+import FixMergeModal from './FixMergeModal.vue'
 
 const characterStore = useCharacterStore()
 const rankStore = useRankStore()
 const syncStore = useSyncStore()
+const profileStore = useProfileStore()
 const alerts = useAlerts()
 
 // --- Local State ---
 const showTierModal = ref(false)
+const showProfileModal = ref(false)
+const fileInputRef = ref<HTMLInputElement | null>(null)
 
 // Computed helpers based on store state
 const hasCharacters = computed(() => characterStore.characters.length > 0)
 const flaggedCount = computed(() => characterStore.flaggedCharacters.length)
 const isCloudConnected = computed(() => !!syncStore.githubToken)
+const activeProfileName = computed(() => profileStore.activeProfile?.name || 'Main Roster')
+
+const handleQuickSwitchProfile = async (profileId: string) => {
+  if (profileId === profileStore.activeProfileId) return
+  const target = profileStore.profiles.find((p) => p.id === profileId)
+  if (!target) return
+  await profileStore.switchProfile(profileId)
+  alerts.showSuccess(`Switched to "${target.name}".`)
+}
+
+const handleQuickNewProfile = async () => {
+  const name = await alerts.promptAction('Enter a name for your new profile:', 'New Profile')
+  if (name && name.trim()) {
+    await profileStore.createProfile(name.trim())
+    alerts.showSuccess(`Created "${name.trim()}"!`)
+  }
+}
 
 const handleStartPreRank = async () => {
   const activeCount = characterStore.unskippedCharacters.length
@@ -54,22 +83,90 @@ const handleStartPreRank = async () => {
   }
 }
 
-// --- Input / Parse Flow ---
+// --- Unified Raw Data Ingestion (Supports Text, Character[], Full Profile, and Full Workspace) ---
+const ingestRawString = async (rawText: string) => {
+  try {
+    let maybeJson: object | null = null
+    try {
+      const parsed: unknown = JSON.parse(rawText)
+      if (parsed && typeof parsed === 'object') {
+        maybeJson = parsed
+      }
+    } catch {
+      // Not JSON; fall through to standard Mudae text parser
+    }
+
+    if (maybeJson) {
+      if (isWorkspaceBackup(maybeJson)) {
+        const confirmed = await alerts.confirmAction(
+          `Restore full workspace backup containing ${maybeJson.profiles.length} profile(s)? This will replace your current local workspace.`,
+          'Restore Workspace Backup',
+        )
+        if (confirmed) {
+          await profileStore.importWorkspace(maybeJson)
+          alerts.showSuccess(`Restored ${maybeJson.profiles.length} profile(s)!`)
+        }
+        return
+      }
+
+      if (isFullProfileBackup(maybeJson)) {
+        if (hasCharacters.value) {
+          const confirmed = await alerts.confirmAction(
+            `Replace "${activeProfileName.value}" with this Full Profile backup (${maybeJson.characters?.length ?? 0} character(s), tiers & state)?`,
+            'Restore Full Profile',
+          )
+          if (!confirmed) return
+        }
+
+        await profileStore.importFullProfile(maybeJson)
+        alerts.showSuccess(`Restored profile into "${activeProfileName.value}"!`)
+        return
+      }
+    }
+
+    const importedCount = characterStore.parseInputField(rawText)
+    if (importedCount === 0) {
+      alerts.showWarning('No characters were found in the provided input.')
+      return
+    }
+    await profileStore.persistActiveProfile()
+    alerts.showSuccess(`Imported ${importedCount} character(s) successfully!`)
+  } catch (error) {
+    console.error(error)
+    alerts.showError(
+      error instanceof Error
+        ? error.message
+        : 'Failed to parse input data. Check the console for details.',
+    )
+  }
+}
+
 const handleParseInput = async () => {
   const inputData = await alerts.promptTextArea(
-    'Paste a previous export or results from $mmi-s / $mmai-s command here.\n\nSuggested commands: $mmi-s and then after importing order $mmai-s to add series data.',
-    'Parse Input',
+    'Paste a previous JSON export (Characters, Full Profile, or Workspace) or results from $mmi-s / $mmai-s here.\n\nSuggested commands: $mmi-s and then after importing order $mmai-s to add series data.',
+    `Import into "${activeProfileName.value}"`,
     'Paste data here...',
   )
 
   if (inputData) {
-    try {
-      characterStore.parseInputField(inputData)
-      alerts.showSuccess('Import parsed and applied successfully!')
-    } catch (error) {
-      console.error(error)
-      alerts.showError('Failed to parse input data. Check the console for details.')
-    }
+    await ingestRawString(inputData)
+  }
+}
+
+const triggerFileUpload = () => {
+  fileInputRef.value?.click()
+}
+
+const handleFileSelected = async (event: Event) => {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+
+  try {
+    const text = await file.text()
+    await ingestRawString(text)
+  } finally {
+    input.value = ''
   }
 }
 
@@ -134,6 +231,78 @@ const handleMassInsert = () => {
   }
 }
 
+const handleMassTransfer = async () => {
+  if (flaggedCount.value === 0) {
+    alerts.showError('You must flag characters first to transfer them.')
+    return
+  }
+
+  const otherProfiles = profileStore.profiles.filter((p) => p.id !== profileStore.activeProfileId)
+  let targetChoice = '__NEW__'
+
+  if (otherProfiles.length > 0) {
+    const options: Record<string, string> = {}
+    for (const p of otherProfiles) {
+      options[p.id] = `${p.name} (${p.characterCount})`
+    }
+    options.__NEW__ = '➕ Create New Profile...'
+
+    const picked = await alerts.promptChoice(
+      `Choose a destination profile for ${flaggedCount.value} selected character(s):`,
+      options,
+      'Transfer to Profile',
+    )
+    if (!picked) return
+    targetChoice = picked
+  }
+
+  let targetName = ''
+  if (targetChoice === '__NEW__') {
+    const newName = await alerts.promptAction(
+      'Enter a name for the new destination profile:',
+      'New Profile',
+    )
+    if (!newName || !newName.trim()) return
+    targetName = newName.trim()
+  } else {
+    targetName = otherProfiles.find((p) => p.id === targetChoice)?.name || 'Profile'
+  }
+
+  const mode = await alerts.promptChoice(
+    `How should ${flaggedCount.value} character(s) be transferred to "${targetName}"?`,
+    {
+      move: `Move (remove from "${activeProfileName.value}")`,
+      copy: `Copy (keep in "${activeProfileName.value}")`,
+    },
+    'Transfer Mode',
+  )
+  if (mode !== 'move' && mode !== 'copy') return
+
+  const result = await profileStore.transferFlaggedCharacters({
+    targetProfileId: targetChoice === '__NEW__' ? null : targetChoice,
+    newProfileName: targetChoice === '__NEW__' ? targetName : undefined,
+    mode,
+  })
+
+  if (!result) return
+
+  if (result.transferred === 0) {
+    alerts.showWarning(
+      `All ${result.skipped} selected character(s) already exist in "${result.targetName}".`,
+    )
+    return
+  }
+
+  const verb = mode === 'move' ? 'Moved' : 'Copied'
+  const skippedSuffix =
+    result.skipped > 0
+      ? ` (${result.skipped} duplicate(s) skipped${mode === 'move' ? ' & left selected' : ''})`
+      : ''
+  alerts.showSuccess(
+    `${verb} ${result.transferred} character(s) to "${result.targetName}"!${skippedSuffix}`,
+  )
+}
+
 const handleDeleteSelected = async () => {
   const confirmed = await alerts.confirmAction(
     'Are you sure you want to delete all selected characters? This cannot be undone.',
@@ -159,10 +328,42 @@ const handleResetMatchCounts = async () => {
 }
 
 // --- Export Flows ---
-const handleExportJSON = () => {
-  // Directly trigger the file download from IO
-  exportCharactersToJson(characterStore.characters)
-  alerts.showSuccess('JSON backup downloaded!')
+const handleExportCharactersJSON = () => {
+  const slug = slugifyFilename(activeProfileName.value)
+  exportCharactersToJson(characterStore.characters, `mudae-${slug}-characters.json`)
+  alerts.showSuccess('Characters JSON downloaded!')
+}
+
+const handleExportFullProfileJSON = () => {
+  const slug = slugifyFilename(activeProfileName.value)
+  const persistedMode = rankStore.mode === AppMode.Placement ? AppMode.Edit : rankStore.mode
+  const persistedLastMode =
+    rankStore.lastRankMode === AppMode.Placement ? null : rankStore.lastRankMode
+  const persistedInProgress = persistedMode !== AppMode.Edit || persistedLastMode !== null
+
+  exportFullAppStateToJson(
+    characterStore.characters,
+    persistedMode,
+    persistedInProgress,
+    characterStore.tierConfig,
+    syncStore.deviceId,
+    `mudae-${slug}-full.json`,
+    persistedLastMode,
+    rankStore.maxSwissRounds,
+  )
+  alerts.showSuccess('Full Profile JSON downloaded!')
+}
+
+const handleExportWorkspaceJSON = async () => {
+  try {
+    const backup = await profileStore.exportWorkspace()
+    const dateTag = new Date().toISOString().slice(0, 10)
+    exportWorkspaceToJson(backup, `mudae-workspace-${dateTag}.json`)
+    alerts.showSuccess(`Exported full workspace (${backup.profiles.length} profiles)!`)
+  } catch (error: unknown) {
+    console.error(error)
+    alerts.showError(error instanceof Error ? error.message : 'Failed to export workspace backup.')
+  }
 }
 
 const handleExportSort = async () => {
@@ -178,11 +379,7 @@ const handleExportSort = async () => {
     )
     if (wantsToCopy) copyToClipboard(output)
   } catch (error: unknown) {
-    if (error instanceof Error) {
-      alerts.showError(error.message)
-    } else {
-      alerts.showError(String(error))
-    }
+    alerts.showError(error instanceof Error ? error.message : String(error))
   }
 }
 
@@ -199,11 +396,7 @@ const handleExportNotes = async () => {
     )
     if (wantsToCopy) copyToClipboard(output)
   } catch (error: unknown) {
-    if (error instanceof Error) {
-      alerts.showError(error.message)
-    } else {
-      alerts.showError(String(error))
-    }
+    alerts.showError(error instanceof Error ? error.message : String(error))
   }
 }
 
@@ -217,12 +410,15 @@ const copyToClipboard = (text: string) => {
 // --- System Actions ---
 const handleReset = async () => {
   const confirmed = await alerts.confirmAction(
-    'Are you sure you want to completely wipe your roster? This cannot be undone!',
-    '⚠️ Reset Data',
+    `Are you sure you want to completely wipe the roster in "${activeProfileName.value}"? Other profiles will not be affected.`,
+    '⚠️ Reset Active Profile',
   )
   if (confirmed) {
+    rankStore.resetSessionState()
+    characterStore.closeFixMerge()
     characterStore.characters = []
-    alerts.showSuccess('Roster reset.')
+    await profileStore.persistActiveProfile()
+    alerts.showSuccess(`"${activeProfileName.value}" roster reset.`)
   }
 }
 
@@ -234,18 +430,29 @@ const toggleCloudSync = async () => {
       alerts.showSuccess('Disconnected from Cloud.')
     }
   } else {
-    // Redirects to GitHub for OAuth
+    await profileStore.persistActiveProfile()
     syncStore.redirectToGitHub()
   }
 }
 </script>
 
 <template>
-  <div class="controls-container">
+  <div class="controls-container" :inert="!profileStore.isReady">
     <!-- IO / Parsing Group -->
-    <div class="control-group">
-      <button class="btn parse-btn" @click="handleParseInput">📥 Parse Input</button>
+    <div class="dropdown">
+      <button class="btn parse-btn">📥 Import ▾</button>
+      <div class="dropdown-content">
+        <button @click="handleParseInput">📋 Paste Text / JSON</button>
+        <button @click="triggerFileUpload">📂 Upload JSON / TXT File</button>
+      </div>
     </div>
+    <input
+      ref="fileInputRef"
+      type="file"
+      accept=".json,.txt"
+      style="display: none"
+      @change="handleFileSelected"
+    />
 
     <!-- Ranking Dropdown -->
     <div class="dropdown">
@@ -271,6 +478,7 @@ const toggleCloudSync = async () => {
     >
       {{ characterStore.isFlagMode ? '🚩 Flagging Mode' : '🖱️ Interactive Mode' }}
     </button>
+
     <!-- Mass Actions Dropdown -->
     <div class="dropdown">
       <button class="btn secondary" :disabled="!hasCharacters">📦 Mass Actions ▾</button>
@@ -287,10 +495,11 @@ const toggleCloudSync = async () => {
           ⏪ Set to Auto-Rank
         </button>
         <button :disabled="flaggedCount === 0" @click="handleMassLink">🔗 Mass Follow-Me</button>
-        <hr class="dropdown-divider" />
-        <button @click="characterStore.massFlagVisible()">
-          👁️ Flag All Visible
+        <button :disabled="flaggedCount === 0" @click="handleMassTransfer">
+          🗂️ Transfer to Profile...
         </button>
+        <hr class="dropdown-divider" />
+        <button @click="characterStore.massFlagVisible()">👁️ Flag All Visible</button>
         <button :disabled="flaggedCount === 0" @click="characterStore.clearAllFlags()">
           ❌ Clear Selection
         </button>
@@ -308,50 +517,118 @@ const toggleCloudSync = async () => {
 
     <!-- View & Exports Dropdown -->
     <div class="dropdown">
-      <button class="btn secondary" :disabled="!hasCharacters">📤 Exports ▾</button>
-      <div class="dropdown-content">
-        <button @click="handleExportSort">🔀 Export Sort ($smp)</button>
-        <button @click="handleExportNotes">📝 Export Notes ($note)</button>
-        <button @click="handleExportJSON">💾 Export JSON</button>
-        <!--- <hr class="dropdown-divider" /> --->
+      <button class="btn secondary">📤 Exports ▾</button>
+      <div class="dropdown-content export-dropdown">
+        <button :disabled="!hasCharacters" @click="handleExportSort">🔀 Export Sort ($smp)</button>
+        <button :disabled="!hasCharacters" @click="handleExportNotes">
+          📝 Export Notes ($note)
+        </button>
+        <hr class="dropdown-divider" />
+        <button :disabled="!hasCharacters" @click="handleExportCharactersJSON">
+          📄 Characters JSON (Roster Only)
+        </button>
+        <button @click="handleExportFullProfileJSON">📦 Full Profile JSON (+ Tiers & State)</button>
+        <button @click="handleExportWorkspaceJSON">🗄️ Full Workspace Backup (All Profiles)</button>
       </div>
     </div>
-    <input
-      type="text"
-      v-model="characterStore.searchQuery"
-      class="search-input"
-      placeholder="Search roster..."
-    />
+
+    <div class="search-wrapper">
+      <input
+        type="text"
+        v-model="characterStore.searchQuery"
+        class="search-input"
+        placeholder="Search roster..."
+      />
+      <button
+        v-if="characterStore.searchQuery"
+        class="search-clear-btn"
+        title="Clear search"
+        @click="characterStore.searchQuery = ''"
+      >
+        ✕
+      </button>
+    </div>
 
     <!-- System Actions -->
     <div class="control-group system-group">
+      <!-- Profile Switcher Dropdown -->
+      <div class="dropdown">
+        <button class="btn primary" title="Switch or Manage Profiles">
+          🗂️ {{ activeProfileName }} ({{ characterStore.characters.length }}) ▾
+        </button>
+        <div class="dropdown-content profile-dropdown">
+          <button
+            v-for="p in profileStore.profiles"
+            :key="p.id"
+            :class="{ 'active-profile-item': p.id === profileStore.activeProfileId }"
+            @click="handleQuickSwitchProfile(p.id)"
+          >
+            <span>{{ p.id === profileStore.activeProfileId ? '● ' : '' }}{{ p.name }}</span>
+            <span class="profile-count">{{ p.characterCount }}</span>
+          </button>
+          <hr class="dropdown-divider" />
+          <button @click="handleQuickNewProfile">➕ Quick New Profile</button>
+          <button @click="showProfileModal = true">⚙️ Manage Profiles...</button>
+        </div>
+      </div>
       <button
         class="btn sync-btn"
         :class="{ connected: isCloudConnected, disconnected: !isCloudConnected }"
+        :disabled="syncStore.isSyncing"
         @click="toggleCloudSync"
         :title="isCloudConnected ? 'Disconnect GitHub Sync' : 'Connect to GitHub Gist'"
       >
-        {{ isCloudConnected ? '🟢 Cloud Connected' : '⚪ Local Storage' }}
+        {{
+          syncStore.isSyncing
+            ? '🔄 Syncing...'
+            : isCloudConnected
+              ? '🟢 Cloud Connected'
+              : '⚪ Local Save'
+        }}
       </button>
 
       <button class="btn danger-btn" @click="handleReset">⚠️ Reset</button>
     </div>
   </div>
+
   <div v-if="showTierModal" class="modal-overlay" @click.self="showTierModal = false">
     <TierConfigModal @close="showTierModal = false" />
+  </div>
+
+  <div v-if="showProfileModal" class="modal-overlay" @click.self="showProfileModal = false">
+    <ProfileManagerModal @close="showProfileModal = false" />
+  </div>
+
+  <div
+    v-if="characterStore.isFixMergeOpen"
+    class="modal-overlay"
+    @click.self="characterStore.closeFixMerge()"
+  >
+    <FixMergeModal @close="characterStore.closeFixMerge()" />
   </div>
 </template>
 
 <style scoped>
 .controls-container {
+  position: sticky;
+  top: 8px;
+  z-index: 500;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  background-color: #1e1f22;
+  background-color: rgba(30, 31, 34, 0.9);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
   padding: 12px 16px;
   border-radius: 8px;
   gap: 12px;
   margin-bottom: 20px;
+}
+
+.controls-container[inert] {
+  opacity: 0.6;
+  pointer-events: none;
 }
 
 .control-group {
@@ -402,18 +679,12 @@ const toggleCloudSync = async () => {
   background-color: #6d6f78;
 }
 
-.btn.rank-btn {
-  background-color: #23a559;
-  color: white;
-}
-.btn.rank-btn:hover:not(:disabled) {
-  background-color: #1a7c43;
-}
-
+.btn.rank-btn,
 .btn.parse-btn {
   background-color: #23a559;
   color: white;
 }
+.btn.rank-btn:hover:not(:disabled),
 .btn.parse-btn:hover:not(:disabled) {
   background-color: #1a7c43;
 }
@@ -457,8 +728,8 @@ const toggleCloudSync = async () => {
   display: none;
   position: absolute;
   background-color: #2b2d31;
-  min-width: 180px;
-  box-shadow: 0px 8px 16px 0px rgba(0, 0, 0, 0.4);
+  min-width: 200px;
+  box-shadow: 0 8px 16px 0 rgba(0, 0, 0, 0.4);
   border-radius: 6px;
   padding: 6px;
   z-index: 100;
@@ -466,6 +737,16 @@ const toggleCloudSync = async () => {
   left: 0;
   margin-top: 4px;
   border: 1px solid #1e1f22;
+}
+
+.profile-dropdown {
+  min-width: 240px;
+  left: auto;
+  right: 0;
+}
+
+.export-dropdown {
+  min-width: 250px;
 }
 
 .dropdown:hover .dropdown-content {
@@ -484,6 +765,11 @@ const toggleCloudSync = async () => {
   cursor: pointer;
   font-size: 13px;
   transition: background 0.1s;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  white-space: nowrap;
 }
 
 .dropdown-content button:hover:not(:disabled) {
@@ -493,6 +779,20 @@ const toggleCloudSync = async () => {
 .dropdown-content button:disabled {
   color: #80848e;
   cursor: not-allowed;
+}
+
+.active-profile-item {
+  color: #fff !important;
+  font-weight: 600;
+  background-color: rgba(88, 101, 242, 0.2) !important;
+}
+
+.profile-count {
+  font-size: 11px;
+  color: #949ba4;
+  background: #1e1f22;
+  padding: 1px 6px;
+  border-radius: 8px;
 }
 
 .dropdown-content::before {
@@ -518,16 +818,6 @@ const toggleCloudSync = async () => {
   margin: 4px 0;
 }
 
-.dropdown-toggle {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
-  color: #dbdee1;
-  font-size: 13px;
-  cursor: pointer;
-}
-
 .selection-indicator {
   background-color: #5865f2;
   color: white;
@@ -551,17 +841,48 @@ const toggleCloudSync = async () => {
 }
 
 .search-input {
+  width: 100%;
+  box-sizing: border-box;
   background-color: #1e1f22;
   color: #dbdee1;
   border: 1px solid #4e5058;
   border-radius: 4px;
-  padding: 8px 12px;
+  padding: 8px 28px 8px 12px;
   font-size: 13px;
   outline: none;
   min-width: 220px;
   font-family: inherit;
 }
+
 .search-input:focus {
   border-color: #5865f2;
+}
+
+.search-wrapper {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 1 1 220px;
+  max-width: 420px;
+}
+
+.search-wrapper .search-input {
+  padding-right: 28px;
+}
+
+.search-clear-btn {
+  position: absolute;
+  right: 6px;
+  background: transparent;
+  border: none;
+  color: #949ba4;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 2px 4px;
+  line-height: 1;
+}
+
+.search-clear-btn:hover {
+  color: #fff;
 }
 </style>

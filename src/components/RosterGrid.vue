@@ -1,13 +1,31 @@
 <script setup lang="ts">
-import { watch, ref } from 'vue'
+import { watch, ref, computed, nextTick, onUnmounted } from 'vue'
 import { useDragAndDrop } from '@formkit/drag-and-drop/vue'
 import { handleEnd } from '@formkit/drag-and-drop'
 import { useCharacterStore } from '@/stores/character'
+import { useProfileStore } from '@/stores/profile'
 import CharacterCard from './CharacterCard.vue'
+import type { Character } from '@/types/character'
 
 const characterStore = useCharacterStore()
-const filteredCards = ref<InstanceType<typeof CharacterCard>[]>([])
-const gridCards = ref<InstanceType<typeof CharacterCard>[]>([])
+const profileStore = useProfileStore()
+
+let draggedCharId: string | null = null
+
+const handleCardPointerDown = (e: PointerEvent) => {
+  draggedCharId = null
+  const parent = parentRef.value
+  if (!parent) return
+  let el = e.target as HTMLElement | null
+  while (el && el.parentElement !== parent) {
+    el = el.parentElement
+  }
+  if (!el) return
+  const idx = Array.from(parent.children).indexOf(el)
+  if (idx !== -1 && characters.value[idx]) {
+    draggedCharId = characters.value[idx]!.id
+  }
+}
 
 const [parentRef, characters] = useDragAndDrop(characterStore.characters, {
   group: 'roster',
@@ -16,18 +34,37 @@ const [parentRef, characters] = useDragAndDrop(characterStore.characters, {
     // 1. Re-invoke FormKit's core drop logic so it finishes updating the DOM and array
     handleEnd(data)
 
+    const movedId = draggedCharId
+    draggedCharId = null
+
     // Prevent sync if a search is active (failsafe)
     if (characterStore.searchQuery) return
 
-    // 2. Diff the newly sorted FormKit array against the original (untouched) Pinia store
-    const oldIdsStr = characterStore.characters.map((c) => c.id).join(',')
-    const newIdsStr = characters.value.map((c) => c.id).join(',')
+    // 2. Compare ID arrays directly against the original Pinia store
+    const previousIds = characterStore.characters.map((c) => c.id)
+    const newIds = characters.value.map((c: Character) => c.id)
 
-    if (newIdsStr !== oldIdsStr) {
-      const newIds = newIdsStr.split(',')
-      const previousIds = oldIdsStr ? oldIdsStr.split(',') : []
+    const orderChanged =
+      previousIds.length !== newIds.length || previousIds.some((id, idx) => id !== newIds[idx])
 
-      if (newIds.length === previousIds.length) {
+    if (!orderChanged) return
+
+    if (newIds.length === previousIds.length) {
+      let oldIndex = -1
+      let newIndex = -1
+
+      // Prefer exact dragged card identity (resolves adjacent upward vs downward swaps unambiguously)
+      if (movedId) {
+        const prevIdx = previousIds.indexOf(movedId)
+        const nextIdx = newIds.indexOf(movedId)
+        if (prevIdx !== -1 && nextIdx !== -1 && prevIdx !== nextIdx) {
+          oldIndex = prevIdx
+          newIndex = nextIdx
+        }
+      }
+
+      // Fallback range diff if pointerdown wasn't captured
+      if (oldIndex === -1 || newIndex === -1) {
         let firstDiff = -1
         let lastDiff = -1
         for (let i = 0; i < newIds.length; i++) {
@@ -37,8 +74,6 @@ const [parentRef, characters] = useDragAndDrop(characterStore.characters, {
           }
         }
         if (firstDiff !== -1 && lastDiff !== -1) {
-          let oldIndex = -1
-          let newIndex = -1
           if (
             previousIds[firstDiff] === newIds[lastDiff] &&
             previousIds[firstDiff + 1] === newIds[firstDiff]
@@ -52,58 +87,124 @@ const [parentRef, characters] = useDragAndDrop(characterStore.characters, {
             oldIndex = lastDiff
             newIndex = firstDiff
           }
-
-          if (oldIndex !== -1 && newIndex !== -1) {
-            characterStore.characters = [...characters.value]
-            characterStore.applyDragAndDropSort(oldIndex, newIndex)
-          } else {
-            characterStore.updateAll([...characters.value])
-          }
         }
-      } else {
-        characterStore.updateAll([...characters.value])
+      }
+
+      if (oldIndex !== -1 && newIndex !== -1) {
+        characterStore.characters = [...characters.value]
+        characterStore.applyDragAndDropSort(oldIndex, newIndex)
+        return
       }
     }
-  }
+
+    characterStore.updateAll([...characters.value])
+  },
 })
-const handleNavigate = (targetIndex: number, listType: 'filtered' | 'grid') => {
-  // 1. Get the logical data array to find the true target
-  const dataList = listType === 'filtered' ? characterStore.filteredCharacters : characters.value
 
-  // 2. Ensure the target index exists within the array bounds
-  if (targetIndex < 0 || targetIndex >= dataList.length) return
+// --- Shared Expanded Backdrop & Navigation ---
+const expandedCharId = ref<string | null>(null)
+const isSlotMounted = ref(false)
 
-  // 3. Grab the ID of the character we actually want to open
-  const targetId = dataList[targetIndex]!.id
+const activeList = computed<Character[]>(() =>
+  characterStore.searchQuery ? characterStore.filteredCharacters : characters.value,
+)
 
-  // 4. Get the scrambled array of Vue component instances
-  const refList = listType === 'filtered' ? filteredCards.value : gridCards.value
+const expandedIndex = computed(() => {
+  if (!expandedCharId.value) return -1
+  return activeList.value.findIndex((c) => c.id === expandedCharId.value)
+})
 
-  // 5. Iterate and match by ID, ignoring the unreliable array index
-  refList.forEach((card) => {
-    if (card?.characterId === targetId) {
-      card.openCard?.()
-    } else {
-      card.closeCard?.()
-    }
-  })
+const isBackdropOpen = computed(() => expandedIndex.value !== -1)
+
+const openCardById = (id: string) => {
+  expandedCharId.value = id
 }
 
-// 2. Sync External Pinia changes (Parses/Imports) INTO FormKit
+const closeExpanded = () => {
+  isSlotMounted.value = false
+  expandedCharId.value = null
+}
+
+const navigateRelative = (delta: number) => {
+  const list = activeList.value
+  const currentIdx = expandedIndex.value
+  if (currentIdx === -1) return
+
+  const nextIdx = currentIdx + delta
+  // Keep exact non-wrapping boundary check from your original handleNavigate
+  if (nextIdx < 0 || nextIdx >= list.length) return
+
+  expandedCharId.value = list[nextIdx]!.id
+}
+
+const handleKeydown = (e: KeyboardEvent) => {
+  if (!isBackdropOpen.value) return
+
+  if (e.key === 'Escape') {
+    const activeEl = document.activeElement
+    if (
+      activeEl instanceof HTMLElement &&
+      (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')
+    ) {
+      activeEl.blur()
+    }
+    closeExpanded()
+    return
+  }
+
+  // Don't hijack left/right arrow keys while typing inside card text inputs
+  const tag = (e.target as HTMLElement | null)?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return
+
+  if (e.key === 'ArrowRight') {
+    e.preventDefault()
+    navigateRelative(1)
+  } else if (e.key === 'ArrowLeft') {
+    e.preventDefault()
+    navigateRelative(-1)
+  }
+}
+
+watch(isBackdropOpen, async (open) => {
+  if (open) {
+    window.addEventListener('keydown', handleKeydown)
+    await nextTick()
+    if (isBackdropOpen.value) {
+      isSlotMounted.value = true
+    }
+  } else {
+    isSlotMounted.value = false
+    expandedCharId.value = null
+    window.removeEventListener('keydown', handleKeydown)
+  }
+})
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleKeydown)
+})
+
+// Sync External Pinia changes (Parses/Imports/Profile Switches) INTO FormKit
 watch(
-  () => characterStore.characters.map((c) => c.id).join(','),
-  (newStoreIdsStr) => {
-    const uiIdsStr = characters.value.map((c) => c.id).join(',')
-    if (newStoreIdsStr !== uiIdsStr) {
-      characters.value.splice(0, characters.value.length, ...characterStore.characters)
+  () => [...characterStore.characters],
+  (storeChars) => {
+    const isOutOfSync =
+      storeChars.length !== characters.value.length ||
+      storeChars.some((c, idx) => c !== characters.value[idx])
+
+    if (isOutOfSync) {
+      characters.value.splice(0, characters.value.length, ...storeChars)
     }
   },
+  { deep: false },
 )
 </script>
 
 <template>
   <div class="roster-container">
-    <div v-if="characterStore.characters.length === 0" class="empty-state">
+    <div v-if="!profileStore.isReady" class="empty-state">
+      <p>Loading workspace...</p>
+    </div>
+    <div v-else-if="characterStore.characters.length === 0" class="empty-state">
       <p>No characters found. Paste an export above to get started!</p>
     </div>
 
@@ -115,10 +216,11 @@ watch(
       <CharacterCard
         v-for="(char, index) in characterStore.filteredCharacters"
         :key="char.id"
-        ref="filteredCards"
         :character="char"
         :index="index"
-        @open-adjacent="(targetIndex) => handleNavigate(targetIndex, 'filtered')"
+        :is-expanded="isSlotMounted && !!characterStore.searchQuery && expandedCharId === char.id"
+        @open="openCardById(char.id)"
+        @close="closeExpanded"
       />
     </div>
 
@@ -127,16 +229,44 @@ watch(
       v-show="characterStore.characters.length > 0 && !characterStore.searchQuery"
       ref="parentRef"
       class="character-card-container"
+      @pointerdown.capture="handleCardPointerDown"
+      @pointercancel.capture="draggedCharId = null"
     >
       <CharacterCard
         v-for="(char, index) in characters"
         :key="char.id"
-        ref="gridCards"
         :character="char"
         :index="index"
-        @open-adjacent="(targetIndex) => handleNavigate(targetIndex, 'grid')"
+        :is-expanded="isSlotMounted && !characterStore.searchQuery && expandedCharId === char.id"
+        @open="openCardById(char.id)"
+        @close="closeExpanded"
       />
     </div>
+
+    <!-- Single Shared Backdrop (never tears down blur when navigating cards) -->
+    <Teleport to="body">
+      <Transition name="fade">
+        <div v-if="isBackdropOpen" class="expanded-backdrop" @click.stop="closeExpanded">
+          <button
+            class="nav-btn prev-btn"
+            :disabled="expandedIndex <= 0"
+            @click.stop="navigateRelative(-1)"
+          >
+            &#10094;
+          </button>
+
+          <div id="expanded-card-slot" @click.stop></div>
+
+          <button
+            class="nav-btn next-btn"
+            :disabled="expandedIndex >= activeList.length - 1"
+            @click.stop="navigateRelative(1)"
+          >
+            &#10095;
+          </button>
+        </div>
+      </Transition>
+    </Teleport>
   </div>
 </template>
 
@@ -175,5 +305,49 @@ watch(
   transform: scale(1.05);
   box-shadow: 0 12px 24px rgba(0, 0, 0, 0.6);
   z-index: 100;
+}
+
+.expanded-backdrop {
+  position: fixed;
+  inset: 0;
+  background-color: rgba(0, 0, 0, 0.7);
+  backdrop-filter: blur(4px);
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.nav-btn {
+  background: rgba(0, 0, 0, 0.5);
+  color: white;
+  border: none;
+  font-size: 2rem;
+  padding: 1rem;
+  cursor: pointer;
+  border-radius: 8px;
+  transition:
+    background 0.2s ease,
+    opacity 0.2s ease;
+  margin: 0 1.5rem;
+}
+
+.nav-btn:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.8);
+}
+
+.nav-btn:disabled {
+  opacity: 0.25;
+  cursor: default;
+}
+
+.fade-enter-active,
+.fade-leave-active {
+  transition: opacity 0.2s ease;
+}
+
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
 }
 </style>
