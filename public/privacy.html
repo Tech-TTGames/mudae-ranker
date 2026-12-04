@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="theme-color" content="#48AC7C" />
+    <title>Privacy Policy — Mudae Ranker</title>
+    <link rel="icon" type="image/png" href="/favicon-96x96.png" sizes="96x96" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="shortcut icon" href="/favicon.ico" />
+    <link rel="stylesheet" href="/legal.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Privacy Policy</h1>
+      <div class="meta">Last updated: 5th December 2026</div>
+
+      <p>
+        <strong>Short version:</strong> Mudae Ranker is a local-first web application. We do not
+        operate a user database, require accounts, or store your character collections on our
+        servers.
+      </p>
+
+      <h2>1. Local Browser Storage</h2>
+      <p>
+        Your profiles, character rosters, notes, and ranking progress are stored locally inside your
+        own browser using <code>IndexedDB</code> and <code>localStorage</code>. Clearing your
+        browser site data removes this local data.
+      </p>
+
+      <h2>2. Optional GitHub Cloud Sync</h2>
+      <ul>
+        <li>
+          If you connect GitHub Cloud Sync, your browser communicates directly with the GitHub API
+          (<code>api.github.com</code>) to read and write a secret Gist in your own GitHub account.
+          Your GitHub tokens and Gist ID are stored locally in your browser.
+        </li>
+        <li>
+          To complete GitHub OAuth sign-in and token rotation without exposing app secrets in the
+          browser, our Cloudflare Worker endpoint transiently forwards your authorization code
+          or refresh token to GitHub and returns the resulting token response to your browser.
+          We do not store, log, or inspect your tokens or roster data.
+        </li>
+      </ul>
+
+      <h2>3. Hosting &amp; Analytics</h2>
+      <p>
+        This site is hosted on <strong>Cloudflare Pages</strong> and uses
+        <strong>Cloudflare Web Analytics</strong> to collect aggregate, cookie-free page-view and
+        performance metrics without cross-site tracking or fingerprinting. Cloudflare may process
+        standard transient network metadata (such as IP addresses and request headers) at the edge
+        for routing, rate limiting, and security protection under
+        <a href="https://www.cloudflare.com/privacypolicy/" target="_blank" rel="noopener"
+          >Cloudflare's Privacy Policy</a
+        >.
+      </p>
+
+      <h2>4. Third-Party Images</h2>
+      <p>
+        Character thumbnails load directly in your browser from the image URLs you import (such as
+        Discord or Mudae CDNs). The site sets a strict <code>no-referrer</code> policy so image
+        hosts do not receive the referring page URL.
+      </p>
+
+      <h2>5. Contact</h2>
+      <p>
+        Questions or issues regarding privacy can be raised on the
+        <a
+          href="https://github.com/Tech-TTGames/mudae-ranker/issues"
+          target="_blank"
+          rel="noopener"
+          >GitHub repository</a
+        >.
+      </p>
+
+      <div class="nav-footer">
+        <a href="/">← Back to Mudae Ranker</a>
+        <span aria-hidden="true">•</span>
+        <a href="/terms">Terms of Use</a>
+      </div>
+    </main>
+  </body>
+</html>

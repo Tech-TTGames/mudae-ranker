@@ -84,7 +84,7 @@ bun run build
 bun run lint
 bun run format
 ```
-*Note: Local builds run fully offline with IndexedDB storage. GitHub OAuth Cloud Sync expects a backend token-exchange endpoint at `/a/token`.*
+*Note: Local builds run fully offline with IndexedDB storage. GitHub OAuth Cloud Sync expects a backend token-exchange endpoint, though we do not require or recommend using one for local testing.*
 
 ## 📜 Credits, History & Notes
 

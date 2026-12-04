@@ -208,6 +208,19 @@ watch(
       <p>No characters found. Paste an export above to get started!</p>
     </div>
 
+    <footer
+      v-if="!profileStore.isReady || characterStore.characters.length === 0"
+      class="empty-legal-links"
+    >
+      <a href="/privacy">Privacy Policy</a>
+      <span aria-hidden="true">•</span>
+      <a href="/terms">Terms of Use</a>
+      <span aria-hidden="true">•</span>
+      <a href="https://github.com/Tech-TTGames/mudae-ranker" target="_blank" rel="noopener">
+        GitHub
+      </a>
+    </footer>
+
     <!-- Active Filter State: Read-Only Grid -->
     <div v-if="characterStore.searchQuery" class="character-card-container is-filtered">
       <div v-if="characterStore.filteredCharacters.length === 0" class="empty-state w-full">
@@ -339,6 +352,27 @@ watch(
 .nav-btn:disabled {
   opacity: 0.25;
   cursor: default;
+}
+
+.empty-legal-links {
+  margin-top: 14px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: #6d6f78;
+}
+
+.empty-legal-links a {
+  color: #949ba4;
+  text-decoration: none;
+  transition: color 0.15s ease;
+}
+
+.empty-legal-links a:hover {
+  color: #dbdee1;
+  text-decoration: underline;
 }
 
 .fade-enter-active,
