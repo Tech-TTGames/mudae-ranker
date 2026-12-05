@@ -9,6 +9,10 @@ const router = createRouter({
       name: 'home',
       component: MainView,
     },
+    {
+      path: '/:pathMatch(.*)*',
+      redirect: '/',
+    },
   ],
 })
 
